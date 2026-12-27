@@ -81,15 +81,18 @@ impl App {
 
     // The mouse.
 
-    /// The pointer moved on screen `n`; if the bar is away, see whether it is being called.
+    /// The pointer moved on screen `n`; if a hidden bar edge is being touched, call it back.
     fn at_the_edge(&mut self, n: usize) {
         // What is full screen has the edge to itself: a video has buttons there, and in a game the
         // pointer goes anywhere without being seen.
-        if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
+        if self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
             return;
         }
+        let Some(bottom_edge) = self.hidden_edge_at_pointer(&self.screens[n]) else {
+            return;
+        };
         let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
-        self.screens[n].touched(&self.st, self.motion, x);
+        self.screens[n].touched_edge(self.motion, x, bottom_edge);
         self.after(Tick::Reveal, 30);
     }
     fn moved(&mut self, h: isize, x: i32, y: i32) {
@@ -268,7 +271,7 @@ impl App {
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
-        let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
+        let calling = (self.revealed.is_some() || self.revealed_bottom.is_some()) && self.screens.iter().any(|s| self.at_edge(s));
         let rest = if calling { 1000 } else { 450 };
         let windows = match &spot {
             Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
@@ -360,7 +363,12 @@ impl App {
             }
         }
         let Some((slot, place)) = hit else {
-            if crate::layout::bar_backdrop_enabled(&self.st) && self.screens[n].side == Side::Here {
+            let backdrop_here = if self.st.cfg.bar.style == smooth_core::config::BarStyle::Mac {
+                self.st.cfg.bar.mac.top_bar_backdrop && self.screens[n].side_top == Side::Here
+            } else {
+                self.st.cfg.bar.backdrop && self.screens[n].side == Side::Here
+            };
+            if backdrop_here {
                 if button == Button::Right {
                     self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
                 } else if self.shown.panel.is_some() {

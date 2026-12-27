@@ -372,6 +372,17 @@ fn sub_popover_surface(c: smooth_core::color::Palette) -> Color {
     }
 }
 
+/// Shared borderless text input used consistently for Title, Description, and Subtask fields in Quick Add.
+fn draw_borderless_field(ui: &mut Ui, r: Rect, field: Field, placeholder: &str, size: f32) {
+    let spot = ui.spot(r, placeholder, 8.0, Act::Field(field));
+    spot.role = Role::Field;
+    spot.glow = None;
+    ui.edit(r.inset(2.0, 0.0), field, placeholder, size);
+    if ui.st.field == Some(field) {
+        ui.p.fill(rect(r.x, r.bottom() - 1.5, r.w, 1.5), 0.75, ui.c.accent.alpha(0.65));
+    }
+}
+
 fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint], chips: &[crate::nototasks::QaPreviewChip]) -> PropAnchors {
     let c = ui.c;
     let mut anchors = PropAnchors::default();
@@ -433,10 +444,7 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
 
     // 3. Borderless Description Input.
     let desc_r = r.cut_top(28.0);
-    let desc_spot = ui.spot(desc_r, tr("Add description..."), 8.0, Act::Field(Field::NotoDesc));
-    desc_spot.role = Role::Field;
-    desc_spot.glow = None;
-    ui.edit(desc_r.inset(2.0, 0.0), Field::NotoDesc, tr("Add description..."), 13.0);
+    draw_borderless_field(ui, desc_r, Field::NotoDesc, tr("Add description..."), 13.0);
     r.cut_top(8.0);
 
     // 4. Collapsible Subtasks Draft Area.
@@ -465,7 +473,7 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
         ui.p.icon(g::ADD, add_btn, 14.0, c.text);
         ui.spot(add_btn, tr("Add"), 8.0, Act::NotoQa(QaAct::AddSubtask));
         add_sub_r.cut_right(6.0);
-        ui.field(add_sub_r, Field::NotoSubtask, tr("Add subtask..."), None, 13.0);
+        draw_borderless_field(ui, add_sub_r, Field::NotoSubtask, tr("Add subtask..."), 13.0);
         r.cut_top(8.0);
     }
 

@@ -54,8 +54,22 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
+pub fn is_mac_top(st: &State, i: Island) -> bool {
+    st.cfg.bar.style == BarStyle::Mac && i != Island::Apps
+}
+
+pub fn island_height(st: &State, i: Island) -> f32 {
+    if i == Island::Pill {
+        pill_height(st)
+    } else if is_mac_top(st, i) {
+        crate::layout::mac_top_height(st)
+    } else {
+        H
+    }
+}
+
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
-    let h = if i == Island::Pill { pill_height(st) } else { H };
+    let h = island_height(st, i);
     let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
     island(&mut f, st, ctx, i);
     (f.x.ceil(), h)
@@ -63,7 +77,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
         Pill::Toast => 62.0,
-        _ if st.cfg.bar.style == BarStyle::Mac => H,
+        _ if st.cfg.bar.style == BarStyle::Mac => crate::layout::mac_top_height(st),
         _ => PILL_H,
     }
 }
@@ -72,12 +86,15 @@ pub fn draw(ui: &mut Ui, i: Island) {
     let sh = ui.p.shared();
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
-        let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
+        let flat_top = is_mac_top(st, i) && st.cfg.bar.mac.top_bar_backdrop;
+        let spot_r = if flat_top { a.inset(0.0, 2.0) } else { a };
+        let radius = if flat_top { 7.0 } else { a.h / 2.0 };
+        let s = ui.spot(spot_r, &whole.0, radius, whole.1);
         s.alt = Act::Open(What::Menu(Menu::Bar));
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
-        // Without words on it, it says them when pointed at.
-        let compact_stat = st.cfg.bar.compact_stats && matches!(i, Island::Memory | Island::Cpu | Island::Disk);
+        // Without words on it (or in compact Mac top bar icon+% mode), show full details on hover.
+        let compact_stat = (st.cfg.bar.compact_stats || is_mac_top(st, i)) && matches!(i, Island::Memory | Island::Cpu | Island::Disk);
         s.tip = if i == Island::Ai && st.cfg.ai.detail == Detail::Rings {
             Some(s.detail.clone())
         } else if compact_stat && !s.detail.is_empty() {
@@ -278,26 +295,39 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     if pins.is_empty() {
         return;
     }
-    let slots = ((ctx.w * 0.18 / 32.0) as usize).max(2);
+    let slim = f.h < 36.0;
+    let slot = if slim { 24.0 } else { 32.0 };
+    let slots = ((ctx.w * 0.18 / slot) as usize).max(2);
     let visible = if pins.len() > slots { slots - 1 } else { pins.len() };
-    f.gap(5.0);
+    f.gap(if slim { 3.0 } else { 5.0 });
     for &i in &pins[..visible] {
-        f.add(32.0, |ui, r| super::quick::tray_icon(ui, i, r.center(32.0, 32.0)));
+        f.add(slot, |ui, r| super::quick::tray_icon(ui, i, r.center(slot, slot)));
     }
     if visible < pins.len() {
-        f.add(36.0, |ui, r| {
-            let q = r.center(36.0, 32.0);
-            ui.center(&format!("+{}", pins.len() - visible), q, 12.0, 600, ui.c.dim);
-            ui.spot(q, tr("In the background"), 11.0, Act::Open(What::Quick(Quick::Main)));
+        let more_w = if slim { 28.0 } else { 36.0 };
+        f.add(more_w, |ui, r| {
+            let q = r.center(more_w, slot);
+            ui.center(&format!("+{}", pins.len() - visible), q, 11.5, 600, ui.c.dim);
+            ui.spot(q, tr("In the background"), if slim { 7.0 } else { 11.0 }, Act::Open(What::Quick(Quick::Main)));
         });
     }
-    f.gap(5.0);
+    f.gap(if slim { 3.0 } else { 5.0 });
 }
 
 fn lunar_clock(f: &mut Flow, st: &State, day: Date) {
     let c = f.c;
     let time = st.clock(minutes(st.now));
     let sample = st.clock(20 * 60);
+    if f.h < 36.0 {
+        let date_str = format!("{}, {:02}/{:02}", weekday_short(day.weekday()).trim_end_matches('.'), day.d, day.m);
+        let lunar_str = smooth_core::lunar::format_short(day);
+        f.sized(&time, &sample, 13.0, 600, c.text);
+        f.gap(6.0);
+        f.text(&date_str, 12.0, 500, c.text);
+        f.gap(5.0);
+        f.text(&lunar_str, 11.5, 400, c.dim);
+        return;
+    }
     f.sized(&time, &sample, 19.0, 700, c.text);
     f.gap(8.0);
     let top = format!("{}, {:02}/{:02}", weekday_short(day.weekday()).trim_end_matches('.'), day.d, day.m);
@@ -310,38 +340,51 @@ fn lunar_clock(f: &mut Flow, st: &State, day: Date) {
     });
 }
 
+/// Crisp full-size icon + percentage text for slim Mac top bar stats (no circular ring or graph).
+fn mac_top_stat(f: &mut Flow, glyph: char, v: f32) {
+    let c = f.c;
+    let icon_col = if v > 0.8 { load_color(&c, v) } else { c.dim };
+    let text_col = if v > 0.8 { load_color(&c, v) } else { c.text };
+    f.gap(8.0);
+    f.icon(glyph, 14.5, icon_col);
+    f.gap(5.0);
+    f.sized(&percent(v), "88%", 12.5, 600, text_col);
+    f.gap(8.0);
+}
+
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
+    let slim = is_mac_top(st, i);
     match i {
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::Clock => {
-            f.gap(12.0);
+            f.gap(if slim { 9.0 } else { 12.0 });
             if st.cfg.general.lunar_clock {
                 lunar_clock(f, st, day);
             } else {
                 let short_month: String = month(day.m).chars().take(3).collect();
                 let date_part = format!("{} {} {}", weekday_short(day.weekday()).trim_end_matches('.'), day.d, short_month);
-                f.text(&date_part, 13.0, 500, c.text);
-                f.gap(7.0);
-                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.0, 600, c.text);
+                f.text(&date_part, if slim { 12.5 } else { 13.0 }, 500, c.text);
+                f.gap(6.0);
+                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), if slim { 12.5 } else { 13.0 }, 600, c.text);
             }
-            f.gap(12.0);
+            f.gap(if slim { 9.0 } else { 12.0 });
             return;
         }
         Island::Status => {
-            f.gap(6.0);
+            f.gap(if slim { 3.0 } else { 6.0 });
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
                 let from = f.x;
                 // The clickable area goes under what is drawn, so reserve it first.
-                f.gap(9.0);
+                f.gap(if slim { 7.0 } else { 9.0 });
                 draw(f);
-                f.gap(9.0);
-                let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+                f.gap(if slim { 7.0 } else { 9.0 });
+                let r = if slim { rect(from, 2.0, f.x - from, f.h - 4.0) } else { rect(from, 4.0, f.x - from, f.h - 8.0) };
                 if let Some(ui) = &mut f.ui {
-                    let s = ui.spot(r, label, 16.0, act);
+                    let s = ui.spot(r, label, if slim { 7.0 } else { 16.0 }, act);
                     s.alt = Act::Open(What::Menu(Menu::Bar));
                     s.detail = detail;
                 }
@@ -387,10 +430,40 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     }
                 });
             }
-            f.gap(6.0);
+            f.gap(if slim { 3.0 } else { 6.0 });
             return;
         }
         _ => {}
+    }
+    if slim {
+        match i {
+            Island::Memory => {
+                let s = &st.stats;
+                let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
+                mac_top_stat(f, g::MEMORY, v);
+                return;
+            }
+            Island::Cpu => {
+                mac_top_stat(f, g::CPU, st.stats.cpu);
+                return;
+            }
+            Island::Disk => {
+                let d = st.stats.disks.first().cloned().unwrap_or_default();
+                let v = match st.cfg.bar.disk {
+                    DiskShows::Free => {
+                        if d.total > 0 {
+                            1.0 - d.free as f32 / d.total as f32
+                        } else {
+                            0.0
+                        }
+                    }
+                    DiskShows::Activity => d.busy,
+                };
+                mac_top_stat(f, g::DISK, v);
+                return;
+            }
+            _ => {}
+        }
     }
     f.gap(10.0);
     match i {
@@ -469,33 +542,43 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let cfg = &st.cfg.ai;
             if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
-                f.x = (f.h - 24.0) / 2.0;
-                f.add(24.0, |ui, r| {
+                let (box_sz, outer_r, step, stroke) = if slim { (20.0, 8.6, 3.0, 2.0) } else { (24.0, 10.6, 3.7, 2.3) };
+                f.x = (f.h - box_sz) / 2.0;
+                f.add(box_sz, |ui, r| {
                     for (i, (_, w)) in on_bar(st).take(3).enumerate() {
                         let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
+                        ui.p.ring(r.cx(), r.cy(), outer_r - step * i as f32, stroke, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
                     }
                 });
-                f.x += (f.h - 24.0) / 2.0;
+                f.x += (f.h - box_sz) / 2.0;
                 return;
             }
             for (p, w) in on_bar(st) {
                 let v = w.used / 100.0;
                 let shown = cfg.shown(v);
-                f.gap(if any { 12.0 } else { 0.0 });
+                f.gap(if any {
+                    if slim {
+                        9.0
+                    } else {
+                        12.0
+                    }
+                } else {
+                    0.0
+                });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
-                f.gap(7.0);
+                let (box_sz, rad, stroke) = if slim { (18.0, 7.2, 2.4) } else { (20.0, 8.5, 3.0) };
+                f.add(box_sz, |ui, r| ui.p.ring(r.cx(), r.cy(), rad, stroke, shown, load_color(&c, v), load_track(&c, v)));
+                f.gap(if slim { 5.0 } else { 7.0 });
                 if cfg.detail == Detail::Names {
-                    f.text(&p.name, 12.5, 400, c.dim);
+                    f.text(&p.name, if slim { 12.0 } else { 12.5 }, 400, c.dim);
                     f.gap(5.0);
                 }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
+                f.sized(&percent(shown), "88%", if slim { 12.5 } else { 13.0 }, 600, c.text);
             }
             if !any {
                 f.icon(g::BOLT, 14.0, c.dim);
                 f.gap(7.0);
-                f.text(tr("AI limits"), 12.5, 400, c.dim);
+                f.text(tr("AI limits"), if slim { 12.0 } else { 12.5 }, 400, c.dim);
             }
         }
         Island::Github => {
@@ -513,23 +596,24 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
         }
         Island::ScreenTime => {
+            let sz = if slim { 18.0 } else { 20.0 };
             for (id, _) in st.screen.top(day, 3) {
-                f.add(20.0, |ui, r| ui.picture(&IconRef::App(id), r.center(20.0, 20.0)));
+                f.add(sz, |ui, r| ui.picture(&IconRef::App(id), r.center(sz, sz)));
                 f.gap(3.0);
             }
             f.gap(5.0);
-            f.text(&span(st.screen.total(day)), 13.0, 600, c.text);
+            f.text(&span(st.screen.total(day)), if slim { 12.5 } else { 13.0 }, 600, c.text);
         }
         Island::Wallpaper => {
-            f.x = 5.0;
-            f.add(74.0, |ui, r| {
-                let r = r.inset(0.0, 5.0);
+            f.x = if slim { 4.0 } else { 5.0 };
+            f.add(if slim { 60.0 } else { 74.0 }, |ui, r| {
+                let r = r.inset(0.0, if slim { 4.0 } else { 5.0 });
                 match &st.wallpaper {
                     Some(b) => ui.p.image(b, r, r.h / 2.0, 1.0),
                     None => ui.p.fill(r, r.h / 2.0, c.track),
                 }
             });
-            f.gap(5.0);
+            f.gap(if slim { 4.0 } else { 5.0 });
             return;
         }
         _ => {}
@@ -646,100 +730,134 @@ pub fn shot_place(st: &State) -> Option<Rect> {
 
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
+    let slim = f.h < 36.0;
     match st.pill() {
         Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
-            f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
+            f.gap(if slim { 9.0 } else { 18.0 });
+            f.add(if slim { 7.0 } else { 8.0 }, |ui, r| ui.p.circle(r.cx(), r.cy(), if slim { 3.0 } else { 3.5 }, c.accent));
+            f.gap(if slim { 7.0 } else { 9.0 });
+            f.text(&greeting(st), if slim { 12.5 } else { 13.5 }, 600, c.text);
+            f.gap(if slim { 10.0 } else { 20.0 });
         }
         Pill::Agents => {
             let list = st.busy_agents();
             let Some(a) = list.first() else { return };
             let waits = a.phase.waits();
-            f.gap(11.0);
-            f.add(26.0, |ui, r| match st.t3() {
-                Some(a) => ui.picture(&IconRef::App(a.id.clone()), r.center(26.0, 26.0)),
-                None => ui.p.icon(g::CODE, r, 16.0, c.dim),
+            f.gap(if slim { 8.0 } else { 11.0 });
+            let ico = if slim { 18.0 } else { 26.0 };
+            f.add(ico, |ui, r| match st.t3() {
+                Some(a) => ui.picture(&IconRef::App(a.id.clone()), r.center(ico, ico)),
+                None => ui.p.icon(g::CODE, r, if slim { 14.0 } else { 16.0 }, c.dim),
             });
-            f.gap(10.0);
+            f.gap(if slim { 7.0 } else { 10.0 });
             let n = list.len() as u64;
             let title = match n {
                 1 => a.title.clone(),
                 _ if waits => plural(n, "agent waits for you", "agents wait for you", ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"]),
                 _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"]),
             };
-            let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
+            let fs = if slim { 12.5 } else { 13.0 };
+            let w = f.sh.measure(&title, fs, 600, None).0.ceil() + 2.0;
             f.add(w.clamp(60.0, 230.0), |ui, r| {
-                if n > 1 {
-                    return ui.text(&title, r, 13.0, 600, if waits { c.warn } else { c.text });
+                if n > 1 || slim {
+                    return ui.text(&title, r, fs, 600, if waits { c.warn } else { c.text });
                 }
                 ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
                 ui.text(doing(a.phase), rect(r.x, 23.0, r.w, 16.0), 11.5, 400, if waits { c.warn } else { c.dim });
             });
-            f.gap(18.0);
+            f.gap(if slim { 10.0 } else { 18.0 });
         }
         Pill::Media => {
             let Some(t) = &st.track else { return };
-            f.gap(8.0);
-            f.add(30.0, |ui, r| {
-                let r = r.center(30.0, 30.0);
+            f.gap(if slim { 6.0 } else { 8.0 });
+            let cov = if slim { 20.0 } else { 30.0 };
+            f.add(cov, |ui, r| {
+                let r = r.center(cov, cov);
                 match &st.cover {
-                    Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
+                    Some(k) => ui.p.image(&k.1, r, if slim { 5.0 } else { 9.0 }, 1.0),
                     None => ui.picture(&IconRef::App(t.app.clone()), r),
                 }
             });
-            f.gap(10.0);
-            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = w.clamp(60.0, 210.0);
-            f.add(shown, |ui, r| {
-                let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
-                let style = Ui::style(13.0, 600, c.text, Align::Left);
-                if full > r.w && st.cfg.look.marquee && st.look.animations {
-                    ui.out.marquee = Some((title, t.title.clone(), style));
-                } else {
-                    ui.p.text(&t.title, title, style);
-                }
-                if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
-                }
-            });
-            f.gap(14.0);
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-            f.gap(16.0);
+            f.gap(if slim { 7.0 } else { 10.0 });
+            if slim {
+                let line = if t.artist.is_empty() { t.title.clone() } else { format!("{} – {}", t.title, t.artist) };
+                let shown = (f.sh.measure(&line, 12.5, 600, None).0.ceil() + 2.0).clamp(60.0, 200.0);
+                f.add(shown, |ui, r| {
+                    let full = ui.p.measure(&line, 12.5, 600);
+                    let style = Ui::style(12.5, 600, c.text, Align::Left);
+                    if full > r.w && st.cfg.look.marquee && st.look.animations {
+                        ui.out.marquee = Some((r, line.clone(), style));
+                    } else {
+                        ui.p.text(&line, r, style);
+                    }
+                });
+                f.gap(8.0);
+                f.add(20.0, |ui, r| ui.out.wave = Some((r.center(20.0, 14.0), music_color(st))));
+                f.gap(9.0);
+            } else {
+                let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
+                let shown = w.clamp(60.0, 210.0);
+                f.add(shown, |ui, r| {
+                    let full = ui.p.measure(&t.title, 13.0, 600);
+                    let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
+                    let style = Ui::style(13.0, 600, c.text, Align::Left);
+                    if full > r.w && st.cfg.look.marquee && st.look.animations {
+                        ui.out.marquee = Some((title, t.title.clone(), style));
+                    } else {
+                        ui.p.text(&t.title, title, style);
+                    }
+                    if let Some(a) = artist {
+                        ui.text(&t.artist, a, 11.5, 400, c.dim);
+                    }
+                });
+                f.gap(14.0);
+                f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+                f.gap(16.0);
+            }
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
             let left = t.left().as_secs_f32();
-            f.gap(10.0);
-            f.add(28.0, |ui, r| {
-                ui.p.ring(r.cx(), r.cy(), 12.0, 3.0, left / t.total.max(1) as f32, c.accent, c.track);
-                ui.p.icon(if t.focus { g::FOCUS } else { g::TIMER }, r, 11.0, c.dim);
-            });
-            f.gap(10.0);
-            f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 15.0, 600, c.text);
-            f.gap(8.0);
-            f.text(
-                if t.paused.is_some() {
-                    tr("Paused")
-                } else if t.focus {
-                    tr("Focus")
-                } else {
-                    tr("Timer")
-                },
-                12.5,
-                400,
-                c.dim,
-            );
-            f.gap(10.0);
-            f.add(30.0, |ui, r| {
-                let r = r.center(30.0, 30.0);
-                let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
-                ui.icon_button(r, gl, l, Act::TimerPause);
-            });
-            f.gap(8.0);
+            f.gap(if slim { 7.0 } else { 10.0 });
+            if slim {
+                f.icon(if t.focus { g::FOCUS } else { g::TIMER }, 14.0, c.accent);
+                f.gap(6.0);
+                f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 13.0, 600, c.text);
+                f.gap(6.0);
+                f.add(22.0, |ui, r| {
+                    let r = r.center(22.0, 22.0);
+                    let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
+                    ui.icon_button(r, gl, l, Act::TimerPause);
+                });
+                f.gap(6.0);
+            } else {
+                f.add(28.0, |ui, r| {
+                    ui.p.ring(r.cx(), r.cy(), 12.0, 3.0, left / t.total.max(1) as f32, c.accent, c.track);
+                    ui.p.icon(if t.focus { g::FOCUS } else { g::TIMER }, r, 11.0, c.dim);
+                });
+                f.gap(10.0);
+                f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 15.0, 600, c.text);
+                f.gap(8.0);
+                f.text(
+                    if t.paused.is_some() {
+                        tr("Paused")
+                    } else if t.focus {
+                        tr("Focus")
+                    } else {
+                        tr("Timer")
+                    },
+                    12.5,
+                    400,
+                    c.dim,
+                );
+                f.gap(10.0);
+                f.add(30.0, |ui, r| {
+                    let r = r.center(30.0, 30.0);
+                    let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
+                    ui.icon_button(r, gl, l, Act::TimerPause);
+                });
+                f.gap(8.0);
+            }
         }
         Pill::Toast => {
             let Some(Toast { note: n, .. }) = &st.toast else { return };
@@ -765,62 +883,75 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::Shot => {
             let Some((shot, item, place)) = st.shot.and_then(|s| Some((s, st.stash.get(s.id)?, shot_place(st)?))) else { return };
-            f.gap(SHOT_GAP);
-            f.add(place.w, |ui, r| {
-                let r = r.center(place.w, place.h);
+            f.gap(if slim { 6.0 } else { SHOT_GAP });
+            let (pw, ph, rad) = if slim {
+                let h = (f.h - 6.0).max(18.0);
+                let w = (h * place.w / place.h.max(1.0)).clamp(h, 40.0).round();
+                (w, h, 5.0)
+            } else {
+                (place.w, place.h, SHOT_ROUND)
+            };
+            f.add(pw, |ui, r| {
+                let r = r.center(pw, ph);
                 match item.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG))) {
                     Some(b) if !shot.away => {
-                        ui.p.image(&b, r, SHOT_ROUND, 1.0);
-                        ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
+                        ui.p.image(&b, r, rad, 1.0);
+                        ui.p.stroke(r, rad, 1.0, c.line);
                     }
                     // Its place, until it is there.
-                    _ => ui.p.fill(r, SHOT_ROUND, c.track),
+                    _ => ui.p.fill(r, rad, c.track),
                 }
             });
-            f.gap(11.0);
+            f.gap(if slim { 7.0 } else { 11.0 });
             let (title, sub) = (tr("Screenshot"), tr("Drag it anywhere"));
-            let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
-            f.add(w, |ui, r| {
-                ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
-                ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
-            });
-            f.gap(20.0);
+            if slim {
+                f.text(title, 12.5, 600, c.text);
+                f.gap(10.0);
+            } else {
+                let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
+                f.add(w, |ui, r| {
+                    ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+                    ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
+                });
+                f.gap(20.0);
+            }
         }
         Pill::Code => {
             let Some(k) = &st.code else { return };
-            f.gap(18.0);
-            f.icon(g::KEY, 14.0, c.dim);
-            f.gap(9.0);
-            f.text(&spaced(&k.digits), 16.0, 600, c.text);
-            f.gap(10.0);
-            f.icon(if k.copied { g::CHECK } else { g::COPY }, 14.0, if k.copied { c.good } else { c.dim });
-            f.gap(18.0);
+            f.gap(if slim { 10.0 } else { 18.0 });
+            f.icon(g::KEY, if slim { 13.5 } else { 14.0 }, c.dim);
+            f.gap(if slim { 7.0 } else { 9.0 });
+            f.text(&spaced(&k.digits), if slim { 13.5 } else { 16.0 }, 600, c.text);
+            f.gap(if slim { 7.0 } else { 10.0 });
+            f.icon(if k.copied { g::CHECK } else { g::COPY }, if slim { 13.5 } else { 14.0 }, if k.copied { c.good } else { c.dim });
+            f.gap(if slim { 10.0 } else { 18.0 });
         }
         Pill::Volume => {
             let v = if st.sound.muted { 0.0 } else { st.sound.volume };
-            f.gap(16.0);
-            f.icon(volume_glyph(st), 16.0, c.text);
-            f.gap(12.0);
-            f.add(130.0, |ui, r| {
+            f.gap(if slim { 10.0 } else { 16.0 });
+            f.icon(volume_glyph(st), if slim { 14.0 } else { 16.0 }, c.text);
+            f.gap(if slim { 9.0 } else { 12.0 });
+            f.add(if slim { 110.0 } else { 130.0 }, |ui, r| {
                 let b = rect(r.x, r.cy() - 3.0, r.w, 6.0);
                 ui.p.fill(b, 3.0, c.track);
                 ui.p.fill(rect(b.x, b.y, (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 }), b.h), 3.0, c.accent);
             });
-            f.gap(12.0);
-            f.sized(&percent(v), "100%", 13.0, 600, c.text);
-            f.gap(16.0);
+            f.gap(if slim { 9.0 } else { 12.0 });
+            f.sized(&percent(v), "100%", if slim { 12.5 } else { 13.0 }, 600, c.text);
+            f.gap(if slim { 10.0 } else { 16.0 });
         }
         Pill::Next(i) => {
             let e = &st.events[i];
             let min = (e.start - st.now + 59) / 60;
-            f.gap(16.0);
-            f.icon(g::CALENDAR, 15.0, c.accent);
-            f.gap(10.0);
-            let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(210.0).ceil() + 1.0;
-            f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
-            f.gap(8.0);
-            f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, 12.5, 400, c.dim);
-            f.gap(18.0);
+            f.gap(if slim { 10.0 } else { 16.0 });
+            f.icon(g::CALENDAR, if slim { 13.5 } else { 15.0 }, c.accent);
+            f.gap(if slim { 7.0 } else { 10.0 });
+            let fs = if slim { 12.5 } else { 13.0 };
+            let w = f.sh.measure(&e.title, fs, 600, None).0.min(210.0).ceil() + 1.0;
+            f.add(w, |ui, r| ui.text(&e.title, r, fs, 600, c.text));
+            f.gap(if slim { 6.0 } else { 8.0 });
+            f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, if slim { 12.0 } else { 12.5 }, 400, c.dim);
+            f.gap(if slim { 10.0 } else { 18.0 });
         }
     }
 }
@@ -899,5 +1030,24 @@ mod tests {
         assert_eq!(panel_what(PanelKind::NotoTasks), What::NotoTasks);
         assert_eq!(panel_what(PanelKind::Notifications), What::Notifications);
         assert_eq!(panel_what(PanelKind::Calendar), What::Calendar);
+    }
+
+    #[test]
+    fn mac_top_bar_stats_use_icon_and_percentage_and_slim_lunar_clock() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.bar.style = BarStyle::Mac;
+        st.cfg.general.lunar_clock = true;
+        let sh = Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+
+        for island in [Island::Disk, Island::Memory, Island::Cpu] {
+            let (w, h) = size(&st, &sh, ctx, island);
+            assert_eq!(h, crate::layout::MAC_TOP_H_COMPACT, "{island:?} should fit compact 28dip Mac top bar");
+            assert!(w > 40.0 && w < 85.0, "{island:?} icon+% width should be compact without chart, got {w}");
+        }
+        let (cw, ch) = size(&st, &sh, ctx, Island::Clock);
+        assert_eq!(ch, crate::layout::MAC_TOP_H_COMPACT);
+        assert!(cw > 110.0 && cw < 240.0, "Single-line lunar clock width should be concise, got {cw}");
     }
 }

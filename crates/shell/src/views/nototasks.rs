@@ -26,7 +26,7 @@ fn weeks(st: &State) -> usize {
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     // Occupy nearly the entire viewport height (clamped cleanly by `layout::popover` above/below the bar,
     // and leaving clear breathing room above the bottom Dock in Mac layout).
-    let reserve = if st.cfg.bar.style == smooth_core::config::BarStyle::Mac { 116.0 } else { 24.0 };
+    let reserve = if st.cfg.bar.style == smooth_core::config::BarStyle::Mac { crate::layout::mac_top_strip(st) + crate::layout::mac_dock_strip(st) + 20.0 } else { 24.0 };
     let h = (ctx.h - reserve).floor().clamp(420.0, (ctx.h - 24.0).floor().max(420.0));
     (W, h)
 }

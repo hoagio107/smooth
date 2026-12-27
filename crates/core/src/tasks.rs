@@ -113,6 +113,8 @@ pub struct Shortcut {
     pub program: String,
     /// The file of the shortcut.
     pub file: String,
+    /// Last modification timestamp of the `.lnk` shortcut file (Unix seconds, 0 if unknown).
+    pub modified_unix_s: i64,
 }
 
 /// The pins, with those that cannot be started exchanged for the app they stand for. That is a helper pinned
@@ -145,6 +147,77 @@ pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> V
 pub fn own_shortcut<'a>(aumid: &str, shortcuts: &'a [Shortcut], apps: &[(&str, &str)]) -> Option<&'a str> {
     let s = shortcuts.iter().find(|s| !aumid.is_empty() && s.id.eq_ignore_ascii_case(aumid))?;
     (s.program.is_empty() && !s.file.is_empty() && !apps.iter().any(|a| a.0.eq_ignore_ascii_case(aumid))).then_some(&s.file)
+}
+
+/// Applies additions and removals made in Windows' own taskbar pins onto a customised Smooth pin list,
+/// preserving Smooth's custom icon ordering and Smooth-only pins.
+/// Returns `true` when `current_pins` or `hidden_apps` changed.
+pub fn sync_windows_pin_delta(current_pins: &mut Vec<String>, hidden_apps: &mut Vec<String>, prev_windows: &[String], next_windows: &[String]) -> bool {
+    let mut changed = false;
+    for id in next_windows {
+        if !prev_windows.iter().any(|p| p.eq_ignore_ascii_case(id)) {
+            if !current_pins.iter().any(|p| p.eq_ignore_ascii_case(id)) {
+                current_pins.push(id.clone());
+                changed = true;
+            }
+            let before = hidden_apps.len();
+            hidden_apps.retain(|h| !h.eq_ignore_ascii_case(id));
+            if hidden_apps.len() != before {
+                changed = true;
+            }
+        }
+    }
+    for id in prev_windows {
+        if !next_windows.iter().any(|n| n.eq_ignore_ascii_case(id)) {
+            let before = current_pins.len();
+            current_pins.retain(|p| !p.eq_ignore_ascii_case(id));
+            if current_pins.len() != before {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// On first upgrade from an older config that had custom `pins` but no `synced_windows_pins` baseline,
+/// adopts any Windows taskbar shortcut modified strictly after `config_mtime_s` (meaning it was pinned
+/// from Windows after the user last edited Smooth's config) while keeping previously unpinned older items out.
+pub fn bootstrap_windows_pins_since(current_pins: &mut Vec<String>, hidden_apps: &mut Vec<String>, windows_pins: &[(String, i64)], config_mtime_s: i64) -> bool {
+    if config_mtime_s <= 0 {
+        return false;
+    }
+    let mut changed = false;
+    for (id, mtime) in windows_pins {
+        if *mtime > config_mtime_s {
+            if !current_pins.iter().any(|p| p.eq_ignore_ascii_case(id)) {
+                current_pins.push(id.clone());
+                changed = true;
+            }
+            let before = hidden_apps.len();
+            hidden_apps.retain(|h| !h.eq_ignore_ascii_case(id));
+            if hidden_apps.len() != before {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Explicitly pulls all current Windows taskbar pins into `current_pins` without overwriting existing order.
+pub fn merge_windows_pins_all(current_pins: &mut Vec<String>, hidden_apps: &mut Vec<String>, windows_pins: &[String]) -> bool {
+    let mut changed = false;
+    for id in windows_pins {
+        if !current_pins.iter().any(|p| p.eq_ignore_ascii_case(id)) {
+            current_pins.push(id.clone());
+            changed = true;
+        }
+        let before = hidden_apps.len();
+        hidden_apps.retain(|h| !h.eq_ignore_ascii_case(id));
+        if hidden_apps.len() != before {
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -200,7 +273,7 @@ mod tests {
     fn pins_that_cannot_be_started_are_exchanged() {
         let apps = [("Edge", r"C:\Edge\msedge.exe"), ("Steam", r"C:\Steam\steam.exe"), ("Vpn", r"C:\P\Vpn\Vpn.Launcher.exe")];
         let shortcuts = [("Vpn.Taskbar", r"C:\P\Vpn\Vpn.Launcher.exe"), ("Only.Pinned", r"D:\only.exe"), ("Edge", r"C:\old.exe")];
-        let shortcuts = shortcuts.map(|(id, exe)| Shortcut { id: id.into(), program: exe.into(), file: format!(r"C:\Pins\{id}.lnk") });
+        let shortcuts = shortcuts.map(|(id, exe)| Shortcut { id: id.into(), program: exe.into(), file: format!(r"C:\Pins\{id}.lnk"), ..Default::default() });
         let pins = s(&["Edge", r"C:\Steam\bin\cef\steamwebhelper.exe", "Vpn.Taskbar", "Gone", r"C:\other.exe", "Steam", "Only.Pinned"]);
         let good = mend(&pins, &shortcuts, &apps);
         assert_eq!(good, s(&["Edge", "Steam", "Vpn", "Gone", r"C:\other.exe", r"D:\only.exe"]));
@@ -210,8 +283,8 @@ mod tests {
     #[test]
     fn profiles_of_a_browser_stay_apart() {
         let apps = [("Browser", r"C:\B\browser.exe")];
-        let own = |n: u8| Shortcut { id: format!("Browser.UserData.Profile{n}"), program: String::new(), file: format!(r"C:\Pins\{n}\Browser.lnk") };
-        let shortcuts = [own(1), own(2), Shortcut { id: "Browser".into(), program: String::new(), file: r"C:\Pins\Browser.lnk".into() }];
+        let own = |n: u8| Shortcut { id: format!("Browser.UserData.Profile{n}"), program: String::new(), file: format!(r"C:\Pins\{n}\Browser.lnk"), ..Default::default() };
+        let shortcuts = [own(1), own(2), Shortcut { id: "Browser".into(), program: String::new(), file: r"C:\Pins\Browser.lnk".into(), ..Default::default() }];
         let pins = s(&["Browser.UserData.Profile1", "Browser", "Browser.UserData.Profile2"]);
         assert_eq!(mend(&pins, &shortcuts, &apps), s(&[r"C:\Pins\1\Browser.lnk", "Browser", r"C:\Pins\2\Browser.lnk"]));
         assert_eq!(own_shortcut("Browser.UserData.Profile2", &shortcuts, &apps), Some(r"C:\Pins\2\Browser.lnk"));
@@ -258,5 +331,31 @@ mod tests {
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
+    }
+
+    #[test]
+    fn windows_pin_delta_merges_additions_and_removals_preserving_custom_order() {
+        let mut custom = s(&["smooth-only", "edge", "explorer"]);
+        let mut hidden = s(&["notepad"]);
+        let prev = s(&["explorer", "edge"]);
+        let next = s(&["explorer", "notepad"]);
+        assert!(sync_windows_pin_delta(&mut custom, &mut hidden, &prev, &next));
+        assert_eq!(custom, s(&["smooth-only", "explorer", "notepad"]));
+        assert!(hidden.is_empty());
+        // No-op when Windows pins did not change.
+        assert!(!sync_windows_pin_delta(&mut custom, &mut hidden, &next, &next));
+    }
+
+    #[test]
+    fn bootstrap_adopts_only_windows_pins_newer_than_config_and_manual_merge_adds_all() {
+        let mut custom = s(&["smooth-only", "explorer"]);
+        let mut hidden = s(&["newly-pinned"]);
+        let win_pins = vec![("explorer".to_string(), 100), ("old-unpinned".to_string(), 150), ("newly-pinned".to_string(), 300)];
+        assert!(bootstrap_windows_pins_since(&mut custom, &mut hidden, &win_pins, 200));
+        assert_eq!(custom, s(&["smooth-only", "explorer", "newly-pinned"]));
+        assert!(hidden.is_empty());
+
+        assert!(merge_windows_pins_all(&mut custom, &mut hidden, &s(&["explorer", "old-unpinned", "newly-pinned"])));
+        assert_eq!(custom, s(&["smooth-only", "explorer", "newly-pinned", "old-unpinned"]));
     }
 }

@@ -83,6 +83,11 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "bar-mac" => {
+            st.cfg.bar.style = smooth_core::config::BarStyle::Mac;
+            st.cfg.general.lunar_clock = true;
+            return Some(vec![]);
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -443,7 +448,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
 fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let is_mac = st.cfg.bar.style == smooth_core::config::BarStyle::Mac;
     let (w, h) = match list.first() {
+        None if is_mac => (1920.0, 220.0),
         None => (1920.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
@@ -458,11 +465,18 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
         }
         match list.first() {
             None => {
+                if is_mac && st.cfg.bar.mac.top_bar_backdrop {
+                    let top_h = layout::mac_top_strip(st);
+                    p.fill_gradient(rect(0.0, 0.0, w, top_h), 0.0, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
+                    p.fill(rect(0.0, top_h - 1.0, w, 1.0), 0.0, st.pal.rim.alpha(st.pal.rim.a * 0.65));
+                }
                 let all = layout::islands(st, sh, &mut ctx, None);
                 for (i, r) in all {
-                    let r = r.offset(0.0, h - ctx.h);
+                    let r = if is_mac && i != Island::Apps { r } else { r.offset(0.0, h - ctx.h) };
                     let what = What::Island(i);
-                    glass(p, st, r, views::radius(&what, r.h));
+                    if crate::surface::glass_fill(st, &what) {
+                        glass(p, st, r, views::radius(&what, r.h));
+                    }
                     view(p, st, ctx, &what, r);
                 }
             }

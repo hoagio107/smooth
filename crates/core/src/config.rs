@@ -17,6 +17,7 @@ macro_rules! choice {
 
 choice!(Edge { Bottom, Top });
 choice!(BarStyle { Smooth, Mac });
+choice!(MacTopHeight { Compact, Normal });
 choice!(StatsPosition { Inline, Left, Right });
 choice!(MacZone { Left, Center, Right });
 choice!(
@@ -192,11 +193,28 @@ pub struct MacConfig {
     pub status_zone: MacZone,
     pub top_bar_backdrop: bool,
     pub split_clock: bool,
+    pub top_height: MacTopHeight,
+    pub top_hide: Hide,
+    pub top_reserve_space: bool,
+    pub dock_hide: Hide,
+    pub dock_reserve_space: bool,
 }
 
 impl Default for MacConfig {
     fn default() -> Self {
-        Self { clock_zone: MacZone::Center, pill_zone: MacZone::Right, stats_zone: MacZone::Left, status_zone: MacZone::Right, top_bar_backdrop: true, split_clock: true }
+        Self {
+            clock_zone: MacZone::Center,
+            pill_zone: MacZone::Right,
+            stats_zone: MacZone::Left,
+            status_zone: MacZone::Right,
+            top_bar_backdrop: true,
+            split_clock: true,
+            top_height: MacTopHeight::Compact,
+            top_hide: Hide::Never,
+            top_reserve_space: true,
+            dock_hide: Hide::Covered,
+            dock_reserve_space: false,
+        }
     }
 }
 
@@ -232,6 +250,8 @@ pub struct Bar {
     pub disk: DiskShows,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
+    /// Last synced Windows taskbar pins (used to merge new Windows "Pin to taskbar" actions into `pins`).
+    pub synced_windows_pins: Vec<String>,
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
@@ -441,6 +461,7 @@ impl Default for Bar {
             labels: true,
             disk: DiskShows::Free,
             pins: None,
+            synced_windows_pins: vec![],
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,

@@ -859,14 +859,28 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+/// Whether this surface paints its own frosted glass fill.
+/// In Mac mode with the unified top glass strip enabled, resting top-bar islands sit directly
+/// on that shared glass strip (except a tall Pill toast that extends below the strip).
+pub fn glass_fill(st: &State, what: &What) -> bool {
+    match what {
+        What::Island(i) if st.cfg.bar.style == smooth_core::config::BarStyle::Mac && *i != smooth_core::config::Island::Apps && st.cfg.bar.mac.top_bar_backdrop => {
+            *i == smooth_core::config::Island::Pill && st.pill() == crate::state::Pill::Toast
+        }
+        _ => true,
+    }
+}
+
 /// Returns `(show_shadow, show_rim)` for a surface based on user appearance settings.
 /// Expanded panels, menus, and popovers always keep shadow and rim; bar pills follow Settings.
-/// In Mac mode with top bar background enabled, top menu bar islands sit flat while the bottom Dock keeps pill settings.
+/// In Mac mode with unified top bar glass enabled, top menu bar islands sit flat while the bottom Dock keeps pill settings.
 pub fn glass_chrome(st: &State, what: &What) -> (bool, bool) {
     match what {
         What::Island(i) => {
-            if st.cfg.bar.style == smooth_core::config::BarStyle::Mac && *i != smooth_core::config::Island::Apps && st.cfg.bar.mac.top_bar_backdrop {
+            if !glass_fill(st, what) {
                 (false, false)
+            } else if *i == smooth_core::config::Island::Pill && st.pill() == crate::state::Pill::Toast {
+                (true, true)
             } else {
                 (st.cfg.look.pill_shadow, st.cfg.look.pill_border)
             }
@@ -883,6 +897,7 @@ impl Surface {
             glass.over()?;
         }
         glass.style(style, &cx.st.pal)?;
+        glass.set_fill(glass_fill(cx.st, what))?;
         let (shadow, rim) = glass_chrome(cx.st, what);
         glass.set_chrome(shadow, rim)?;
         glass.set_anchor(anchor.0, anchor.1)?;
@@ -903,6 +918,7 @@ impl Surface {
             change = views::Change::Page;
         }
         self.what = what.clone();
+        self.glass.set_fill(glass_fill(cx.st, what))?;
         let (shadow, rim) = glass_chrome(cx.st, what);
         self.glass.set_chrome(shadow, rim)?;
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
@@ -948,6 +964,7 @@ impl Surface {
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         self.glass.style(style, &cx.st.pal)?;
+        self.glass.set_fill(glass_fill(cx.st, &self.what))?;
         let (shadow, rim) = glass_chrome(cx.st, &self.what);
         self.glass.set_chrome(shadow, rim)?;
         for (p, _) in self.old.drain(..) {

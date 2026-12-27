@@ -356,6 +356,34 @@ pub fn launch_with_fallback(id: &str, shortcut_file: &str, target_exe: &str, adm
     false
 }
 
+/// Folder where Windows Explorer writes pinned taskbar shortcuts (`*.lnk`).
+fn user_pinned_taskbar_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    dir.is_dir().then_some(dir)
+}
+
+fn file_mtime_unix_s(path: &Path) -> i64 {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn shortcut_from_lnk(path: &Path) -> Option<Shortcut> {
+    unsafe {
+        let i: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let target = prop(&i, &PKEY_Link_TargetParsingPath);
+        let mut id = prop(&i, &PKEY_AppUserModel_ID);
+        if id.is_empty() {
+            id = target.clone();
+        }
+        let file = path.to_string_lossy().into_owned();
+        if id.is_empty() {
+            id = file.clone();
+        }
+        let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
+        let modified_unix_s = file_mtime_unix_s(path);
+        (!id.is_empty()).then_some(Shortcut { id, program: if plain { target } else { String::new() }, file, modified_unix_s })
+    }
+}
+
 /// What is pinned to the Windows taskbar, in its order.
 pub fn taskbar_pins() -> Vec<Shortcut> {
     let blob = reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites").unwrap_or_default();
@@ -366,11 +394,28 @@ pub fn taskbar_pins() -> Vec<Shortcut> {
         let n = u32::from_le_bytes(blob[at + 1..at + 5].try_into().unwrap()) as usize;
         let Some(list) = blob.get(at + 5..at + 5 + n) else { break };
         if let Some(p) = pin(list) {
-            if !out.iter().any(|o| o.id == p.id) {
+            if !out.iter().any(|o| o.id.eq_ignore_ascii_case(&p.id)) {
                 out.push(p);
             }
         }
         at += 5 + n;
+    }
+    // Explorer can create a `.lnk` in `User Pinned\TaskBar` before flushing `Taskband\Favorites`.
+    if let Some(dir) = user_pinned_taskbar_dir() {
+        let mut links: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
+        links.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+        for lnk in links {
+            if let Some(s) = shortcut_from_lnk(&lnk) {
+                let already = out.iter().any(|o| {
+                    o.id.eq_ignore_ascii_case(&s.id)
+                        || (!s.file.is_empty() && o.file.eq_ignore_ascii_case(&s.file))
+                        || (!s.program.is_empty() && !o.program.is_empty() && o.program.eq_ignore_ascii_case(&s.program))
+                });
+                if !already {
+                    out.push(s);
+                }
+            }
+        }
     }
     out
 }
@@ -400,7 +445,8 @@ fn pin(list: &[u8]) -> Option<Shortcut> {
             id = file.clone();
         }
         let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
-        (!id.is_empty()).then_some(Shortcut { id, program: if plain { target } else { String::new() }, file })
+        let modified_unix_s = if file.is_empty() { 0 } else { file_mtime_unix_s(Path::new(&file)) };
+        (!id.is_empty()).then_some(Shortcut { id, program: if plain { target } else { String::new() }, file, modified_unix_s })
     }
 }
 
@@ -541,6 +587,18 @@ pub fn watch(post: Post<()>) {
         const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
         for (root, path) in [(HKEY_CURRENT_USER, PACKAGES)].into_iter().chain(LISTS) {
             sources.extend(Source::reg(root, path));
+        }
+        wait_loop(sources, None, post);
+    });
+}
+
+/// Reports whenever apps are pinned or unpinned on the Windows taskbar.
+pub fn watch_taskbar_pins(post: Post<()>) {
+    crate::util::thread("pins-watch", move || {
+        let mut sources = vec![];
+        sources.extend(Source::reg(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"));
+        if let Some(dir) = user_pinned_taskbar_dir() {
+            sources.extend(Source::dir(&dir, false));
         }
         wait_loop(sources, None, post);
     });

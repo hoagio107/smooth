@@ -52,7 +52,7 @@ pub(super) fn calendar_height(st: &State) -> f32 {
 
 pub(super) fn apply_pill_height(st: &State, ctx: Ctx, natural: f32) -> f32 {
     use smooth_core::config::{BarStyle, PanelHeight};
-    let reserve = if st.cfg.bar.style == BarStyle::Mac { 116.0 } else { 24.0 };
+    let reserve = if st.cfg.bar.style == BarStyle::Mac { crate::layout::mac_top_strip(st) + crate::layout::mac_dock_strip(st) + 20.0 } else { 24.0 };
     let max_h = (ctx.h - reserve).max(240.0);
     let target = match st.cfg.home.pill_height {
         PanelHeight::Auto => natural,

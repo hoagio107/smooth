@@ -248,20 +248,39 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.style == BarStyle::Smooth {
                 l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
                 l.toggle(tr("Bar background"), tr("Keep a solid strip behind the bar over full-screen windows"), cfg.bar.backdrop, |c| c.bar.backdrop ^= true);
-            }
-            l.pick(
-                tr("Hide by itself"),
-                tr("Touch the edge of the screen to bring it back"),
-                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
-            );
-            match cfg.bar.hide {
-                Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
-                Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
-                Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
-            }
-            if cfg.bar.style == BarStyle::Mac {
+                l.pick(
+                    tr("Hide by itself"),
+                    tr("Touch the edge of the screen to bring it back"),
+                    picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+                );
+                match cfg.bar.hide {
+                    Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
+                    Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
+                    Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
+                }
+            } else {
                 l.section(tr("Mac top bar"));
-                l.toggle(tr("Top bar background"), tr("Show a full-width dark strip behind the Mac top bar"), cfg.bar.mac.top_bar_backdrop, |c| c.bar.mac.top_bar_backdrop ^= true);
+                l.pick(
+                    tr("Top bar height"),
+                    "",
+                    &[
+                        (tr("Compact"), cfg.bar.mac.top_height == MacTopHeight::Compact, Rc::new(|c: &mut Config| c.bar.mac.top_height = MacTopHeight::Compact) as Change),
+                        (tr("Normal"), cfg.bar.mac.top_height == MacTopHeight::Normal, Rc::new(|c: &mut Config| c.bar.mac.top_height = MacTopHeight::Normal) as Change),
+                    ],
+                );
+                l.toggle(tr("Top bar background"), tr("Unified frosted glass bar across the top of the screen"), cfg.bar.mac.top_bar_backdrop, |c| c.bar.mac.top_bar_backdrop ^= true);
+                l.pick(
+                    tr("Top bar visibility"),
+                    tr("Touch the edge of the screen to bring it back"),
+                    &[
+                        (tr("Never"), cfg.bar.mac.top_hide == Hide::Never, Rc::new(|c: &mut Config| c.bar.mac.top_hide = Hide::Never) as Change),
+                        (tr("When in the way"), cfg.bar.mac.top_hide == Hide::Covered, Rc::new(|c: &mut Config| c.bar.mac.top_hide = Hide::Covered) as Change),
+                        (tr("Always"), cfg.bar.mac.top_hide == Hide::Always, Rc::new(|c: &mut Config| c.bar.mac.top_hide = Hide::Always) as Change),
+                    ],
+                );
+                if cfg.bar.mac.top_hide == Hide::Never {
+                    l.toggle(tr("Keep space for the top bar"), tr("Maximised windows end below the top bar"), cfg.bar.mac.top_reserve_space, |c| c.bar.mac.top_reserve_space ^= true);
+                }
                 l.toggle(tr("Separate date and clock"), tr("Place the date and clock independently from status icons"), cfg.bar.mac.split_clock, |c| c.bar.mac.split_clock ^= true);
                 if cfg.bar.mac.split_clock {
                     l.pick(
@@ -301,10 +320,24 @@ fn rows(l: &mut List, p: Page) {
                         (tr("Right"), cfg.bar.mac.status_zone == MacZone::Right, Rc::new(|c: &mut Config| c.bar.mac.status_zone = MacZone::Right) as Change),
                     ],
                 );
+                l.section(tr("Mac bottom dock"));
+                l.pick(
+                    tr("Bottom dock visibility"),
+                    tr("Touch the edge of the screen to bring it back"),
+                    &[
+                        (tr("Never"), cfg.bar.mac.dock_hide == Hide::Never, Rc::new(|c: &mut Config| c.bar.mac.dock_hide = Hide::Never) as Change),
+                        (tr("When in the way"), cfg.bar.mac.dock_hide == Hide::Covered, Rc::new(|c: &mut Config| c.bar.mac.dock_hide = Hide::Covered) as Change),
+                        (tr("Always"), cfg.bar.mac.dock_hide == Hide::Always, Rc::new(|c: &mut Config| c.bar.mac.dock_hide = Hide::Always) as Change),
+                    ],
+                );
+                if cfg.bar.mac.dock_hide == Hide::Never {
+                    l.toggle(tr("Keep space for the dock"), tr("Maximised windows end above the dock"), cfg.bar.mac.dock_reserve_space, |c| c.bar.mac.dock_reserve_space ^= true);
+                }
             }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
+            l.button(tr("Windows taskbar pins"), tr("Pull apps pinned from Windows into Smooth Bar"), tr("Sync now"), Act::SyncWindowsPins);
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray && *i != Island::Clock) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
@@ -312,7 +345,7 @@ fn rows(l: &mut List, p: Page) {
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
-            if cfg.bar.order.iter().any(|i| matches!(i, Island::Memory | Island::Cpu | Island::Disk)) {
+            if cfg.bar.style == BarStyle::Smooth && cfg.bar.order.iter().any(|i| matches!(i, Island::Memory | Island::Cpu | Island::Disk)) {
                 l.toggle(tr("Compact stats"), tr("Show Disk, Memory and Processor as icons with circular gauges"), cfg.bar.compact_stats, |c| c.bar.compact_stats ^= true);
             }
             if cfg.bar.style == BarStyle::Smooth && cfg.bar.order.iter().any(|i| crate::layout::is_stat_island(*i)) {
@@ -367,12 +400,8 @@ fn rows(l: &mut List, p: Page) {
                     c.optimize.stop_updaters ^= true
                 });
                 l.toggle(tr("Stop Windows Search on Optimize"), tr("Pause background search indexing until restarted"), cfg.optimize.stop_search, |c| c.optimize.stop_search ^= true);
-                let managed_svcs: Vec<(String, String, bool)> = st
-                    .services
-                    .iter()
-                    .filter(|s| s.installed && smooth_core::optimize::is_service_enabled(&cfg.optimize, s))
-                    .map(|s| (s.name.clone(), s.display.clone(), s.running))
-                    .collect();
+                let managed_svcs: Vec<(String, String, bool)> =
+                    st.services.iter().filter(|s| s.installed && smooth_core::optimize::is_service_enabled(&cfg.optimize, s)).map(|s| (s.name.clone(), s.display.clone(), s.running)).collect();
                 let stopped_svcs: Vec<String> = managed_svcs.iter().filter(|(_, _, r)| !*r).map(|(n, _, _)| n.clone()).collect();
                 if !stopped_svcs.is_empty() {
                     let count_sub = format!("{} {}", stopped_svcs.len(), tr("services"));

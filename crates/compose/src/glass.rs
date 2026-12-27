@@ -101,6 +101,7 @@ pub struct Glass {
     anchor: Cell<(f32, f32)>,
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
+    show_fill: Cell<bool>,
     show_shadow: Cell<bool>,
     show_rim: Cell<bool>,
     pressed: Cell<bool>,
@@ -179,6 +180,7 @@ impl Glass {
             anchor: Cell::new((0.0, 0.0)),
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
+            show_fill: Cell::new(true),
             show_shadow: Cell::new(true),
             show_rim: Cell::new(true),
             pressed: Cell::new(false),
@@ -203,6 +205,18 @@ impl Glass {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(e)?;
         x.SetReferenceParameter(h!("g"), &self.props)?;
         Ok(x)
+    }
+
+    /// Show or hide the backdrop & tint fill (used when an island sits inside a shared glass bar).
+    pub fn set_fill(&self, fill: bool) -> Result<()> {
+        if self.show_fill.replace(fill) != fill {
+            self.backdrop.SetIsVisible(fill)?;
+            self.tint.SetIsVisible(fill)?;
+            if let Some(f) = &*self.frost.borrow() {
+                f.SetIsVisible(fill)?;
+            }
+        }
+        Ok(())
     }
 
     /// Independently show or hide the drop shadow and rim border on this piece of glass.
@@ -242,7 +256,7 @@ impl Glass {
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
-            f.SetIsVisible(live)?;
+            f.SetIsVisible(live && self.show_fill.get())?;
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);

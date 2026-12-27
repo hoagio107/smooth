@@ -74,6 +74,9 @@ impl App {
                 v.retain(|p| *p != id);
                 self.set(|c| c.bar.pins = Some(v));
             }
+            Act::SyncWindowsPins => {
+                self.sync_all_windows_pins();
+            }
             Act::StartPin(id, on) => {
                 let mut v = crate::views::start::pinned(&self.st);
                 v.retain(|p| *p != id);

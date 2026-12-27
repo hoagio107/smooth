@@ -3,7 +3,7 @@ use crate::state::State;
 use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{BarStyle, Edge, Island, MacZone, StatsPosition};
+use smooth_core::config::{BarStyle, Edge, Island, MacTopHeight, MacZone, StatsPosition};
 use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
@@ -11,11 +11,36 @@ use std::cmp::Ordering;
 pub const GAP: f32 = 8.0;
 pub const MARGIN: f32 = 8.0;
 pub const FLAT_EDGE_MARGIN: f32 = 3.0;
-pub const MAC_TOP_MARGIN: f32 = 2.0;
+pub const MAC_TOP_MARGIN: f32 = 1.0;
+pub const MAC_TOP_H_COMPACT: f32 = 28.0;
+pub const MAC_TOP_H_NORMAL: f32 = 34.0;
 /// The strip kept free for the bar.
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
+
+pub fn mac_top_height(st: &State) -> f32 {
+    match st.cfg.bar.mac.top_height {
+        MacTopHeight::Compact => MAC_TOP_H_COMPACT,
+        MacTopHeight::Normal => MAC_TOP_H_NORMAL,
+    }
+}
+
+pub fn mac_top_margin(st: &State) -> f32 {
+    if st.cfg.bar.mac.top_bar_backdrop {
+        MAC_TOP_MARGIN
+    } else {
+        edge_margin(st)
+    }
+}
+
 /// Height of the Mac-style top menu bar strip.
-pub const MAC_TOP_STRIP: f32 = bar::H + MAC_TOP_MARGIN * 2.0;
+pub fn mac_top_strip(st: &State) -> f32 {
+    mac_top_height(st) + mac_top_margin(st) * 2.0
+}
+
+/// Height of the Mac-style bottom dock strip.
+pub fn mac_dock_strip(st: &State) -> f32 {
+    bar::H + edge_margin(st) * 2.0
+}
 
 pub fn is_stat_island(i: Island) -> bool {
     matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network)
@@ -45,14 +70,6 @@ pub fn mac_zone(st: &State, i: Island) -> MacZone {
     }
 }
 
-/// Whether a full-width dark/solid backdrop strip is enabled for the active layout style.
-pub fn bar_backdrop_enabled(st: &State) -> bool {
-    match st.cfg.bar.style {
-        BarStyle::Smooth => st.cfg.bar.backdrop,
-        BarStyle::Mac => st.cfg.bar.mac.top_bar_backdrop,
-    }
-}
-
 /// Which screen edge hosts the full-width backdrop strip and reserved AppBar space.
 pub fn bar_backdrop_edge(st: &State) -> Edge {
     match st.cfg.bar.style {
@@ -73,7 +90,7 @@ pub fn edge_margin(st: &State) -> f32 {
 /// Height of the bar strip reserved along the screen edge (and drawn by the optional backdrop).
 pub fn strip_height(st: &State) -> f32 {
     if st.cfg.bar.style == BarStyle::Mac {
-        return MAC_TOP_STRIP;
+        return mac_top_strip(st);
     }
     if st.cfg.look.pill_shadow {
         STRIP
@@ -91,6 +108,10 @@ fn place_mac(st: &State, sh: &Shared, ctx: &mut Ctx) -> Vec<(Island, Rect)> {
     let dock_edge = edge_margin(st);
     let dock_y = ctx.h - dock_edge - bar::H;
 
+    let top_margin = mac_top_margin(st);
+    let top_h = mac_top_height(st);
+    let top_gap = if st.cfg.bar.mac.top_bar_backdrop { 4.0 } else { GAP };
+
     let mut top_order: Vec<Island> = st.cfg.bar.order.iter().copied().filter(|i| *i != Island::Apps && *i != Island::Clock).collect();
     if st.cfg.bar.mac.split_clock {
         top_order.push(Island::Clock);
@@ -99,7 +120,7 @@ fn place_mac(st: &State, sh: &Shared, ctx: &mut Ctx) -> Vec<(Island, Rect)> {
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
 
     // Drop optional widgets first if the top menu bar overflows a narrow monitor.
-    while items.iter().map(|i| i.w + GAP).sum::<f32>() - GAP > ctx.w - MARGIN * 2.0 {
+    while items.iter().map(|i| i.w + top_gap).sum::<f32>() - top_gap > ctx.w - MARGIN * 2.0 {
         let Some(out) = items.iter().rev().find(|i| !i.kind.fixed() && i.kind != Island::Clock).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
@@ -113,7 +134,7 @@ fn place_mac(st: &State, sh: &Shared, ctx: &mut Ctx) -> Vec<(Island, Rect)> {
         }
     }
 
-    let row_w = |v: &[Item<Island>]| if v.is_empty() { 0.0 } else { v.iter().map(|i| i.w + GAP).sum::<f32>() - GAP };
+    let row_w = |v: &[Item<Island>]| if v.is_empty() { 0.0 } else { v.iter().map(|i| i.w + top_gap).sum::<f32>() - top_gap };
     let left_w = row_w(&left_items);
     let center_w = row_w(&center_items);
     let right_w = row_w(&right_items);
@@ -122,23 +143,23 @@ fn place_mac(st: &State, sh: &Shared, ctx: &mut Ctx) -> Vec<(Island, Rect)> {
     let push_top = |out: &mut Vec<(Island, Rect)>, list: &[Item<Island>], start_x: f32| {
         let mut x = start_x.round();
         for i in list {
-            let h = if i.kind == Island::Pill { bar::pill_height(st) } else { bar::H };
-            out.push((i.kind, rect(x, MAC_TOP_MARGIN, i.w, h)));
-            x += i.w + GAP;
+            let h = if i.kind == Island::Pill { bar::pill_height(st) } else { top_h };
+            out.push((i.kind, rect(x, top_margin, i.w, h)));
+            x += i.w + top_gap;
         }
     };
 
     push_top(&mut out, &left_items, MARGIN);
     let right_x = (ctx.w - MARGIN - right_w).max(MARGIN);
     if !center_items.is_empty() {
-        let min_x = if left_items.is_empty() { MARGIN } else { MARGIN + left_w + GAP };
-        let max_x = if right_items.is_empty() { ctx.w - MARGIN - center_w } else { right_x - GAP - center_w };
+        let min_x = if left_items.is_empty() { MARGIN } else { MARGIN + left_w + top_gap };
+        let max_x = if right_items.is_empty() { ctx.w - MARGIN - center_w } else { right_x - top_gap - center_w };
         let ideal = ((ctx.w - center_w) / 2.0).round();
         let cx = if min_x <= max_x { ideal.clamp(min_x, max_x) } else { min_x };
         push_top(&mut out, &center_items, cx);
     }
     if !right_items.is_empty() {
-        let min_rx = out.iter().map(|(_, r)| r.right() + GAP).fold(MARGIN, f32::max);
+        let min_rx = out.iter().map(|(_, r)| r.right() + top_gap).fold(MARGIN, f32::max);
         push_top(&mut out, &right_items, right_x.max(min_rx));
     }
 
@@ -288,9 +309,23 @@ fn from_bottom_edge(st: &State, ctx: Ctx, from: Rect) -> bool {
 /// Keep the whole row clear, even when a notification makes the pill taller.
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     let bottom = from_bottom_edge(st, ctx, from);
-    let edge = if st.cfg.bar.style == BarStyle::Mac && !bottom { MAC_TOP_MARGIN } else { edge_margin(st) };
-    let gap = if st.cfg.bar.magnify && (st.cfg.bar.style == BarStyle::Smooth || bottom) { 16.0 } else { 10.0 };
-    let bar_h = if st.cfg.bar.style == BarStyle::Mac && bottom { bar::H } else { bar::pill_height(st) };
+    let edge = if st.cfg.bar.style == BarStyle::Mac && !bottom { mac_top_margin(st) } else { edge_margin(st) };
+    let gap = if st.cfg.bar.style == BarStyle::Mac && !bottom {
+        8.0
+    } else if st.cfg.bar.magnify {
+        16.0
+    } else {
+        10.0
+    };
+    let bar_h = if st.cfg.bar.style == BarStyle::Mac {
+        if bottom {
+            bar::H
+        } else {
+            bar::pill_height(st).max(mac_top_height(st))
+        }
+    } else {
+        bar::pill_height(st)
+    };
     let inset = edge + bar_h + gap;
     let w = size.0.min((ctx.w - 2.0 * MARGIN).max(1.0)).floor();
     let h = size.1.min((ctx.h - inset - MARGIN).max(1.0)).floor();
@@ -302,8 +337,16 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let is_bottom = from_bottom_edge(st, ctx, from);
-    let edge = if st.cfg.bar.style == BarStyle::Mac && !is_bottom { MAC_TOP_MARGIN } else { edge_margin(st) };
-    let bar_h = if st.cfg.bar.style == BarStyle::Mac { bar::H } else { bar::PILL_H };
+    let edge = if st.cfg.bar.style == BarStyle::Mac && !is_bottom { mac_top_margin(st) } else { edge_margin(st) };
+    let bar_h = if st.cfg.bar.style == BarStyle::Mac {
+        if is_bottom {
+            bar::H
+        } else {
+            mac_top_height(st)
+        }
+    } else {
+        bar::PILL_H
+    };
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
     let bottom = ctx.h - edge - bar_h;
     let y = if is_bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(edge + bar_h - 3.0) + gap };
@@ -312,10 +355,11 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     if st.cfg.bar.style == BarStyle::Mac {
-        if y < MAC_TOP_STRIP {
-            return above(st, ctx, rect(x, MAC_TOP_STRIP, 0.0, 0.0), s, 4.0);
+        let top_strip = mac_top_strip(st);
+        if y < top_strip {
+            return above(st, ctx, rect(x, top_strip, 0.0, 0.0), s, 4.0);
         }
-        let dock_strip = bar::H + edge_margin(st) * 2.0;
+        let dock_strip = mac_dock_strip(st);
         if y > ctx.h - dock_strip {
             return above(st, ctx, rect(x, ctx.h - dock_strip, 0.0, 0.0), s, 4.0);
         }
@@ -495,9 +539,19 @@ mod tests {
 
         assert!(apps.y > 900.0, "Apps dock should be at bottom");
         assert_eq!(clock.y, MAC_TOP_MARGIN);
+        assert_eq!(clock.h, MAC_TOP_H_COMPACT, "Compact Mac top bar defaults to 28 dip");
+        assert_eq!(disk.h, MAC_TOP_H_COMPACT, "Mac top bar stats match compact height");
+        assert_eq!(strip_height(&st), MAC_TOP_H_COMPACT + MAC_TOP_MARGIN * 2.0);
         assert!((clock.cx() - 960.0).abs() <= 2.0, "Clock centered by default");
         assert!(disk.x < clock.x, "Stats on left by default");
         assert!(pill.x > clock.right(), "Pill on right by default");
+
+        // Normal Mac top bar height expands cleanly to 34 dip.
+        st.cfg.bar.mac.top_height = MacTopHeight::Normal;
+        let vn = islands(&st, &sh, &mut ctx, None);
+        assert_eq!(vn.iter().find(|(i, _)| *i == Island::Clock).unwrap().1.h, MAC_TOP_H_NORMAL);
+        assert_eq!(strip_height(&st), MAC_TOP_H_NORMAL + MAC_TOP_MARGIN * 2.0);
+        st.cfg.bar.mac.top_height = MacTopHeight::Compact;
 
         // Popovers from Top Bar open downward; from Bottom Dock open upward.
         let top_pop = popover(&st, ctx, clock, (400.0, 300.0));

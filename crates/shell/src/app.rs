@@ -63,6 +63,7 @@ pub enum Tick {
     Hop,
     Switcher,
     Apps,
+    Pins,
     Files,
     Towns,
     Rescan,
@@ -190,8 +191,10 @@ pub struct App {
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
     reached: Vec<isize>,
-    /// The screen where the pointer called the bar back.
+    reached_bottom: Vec<isize>,
+    /// The screen where the pointer called the top/main bar or bottom dock back.
     pub revealed: Option<isize>,
+    pub revealed_bottom: Option<isize>,
     pub game: bool,
     visible: bool,
     listening: bool,
@@ -217,6 +220,8 @@ pub struct App {
     apps_at: Option<Instant>,
     /// How long to wait before each further look at them, the next one last.
     apps_again: Vec<u64>,
+    /// Follow-up pin re-read delays (Explorer can flush `Taskband\Favorites` after writing `.lnk`).
+    pins_again: Vec<u64>,
     /// About updates, from one run to the next.
     memory: Memory,
     /// The pins the order of the apps was made for.
@@ -297,7 +302,9 @@ impl App {
             tray_menu: None,
             covered: vec![],
             reached: vec![],
+            reached_bottom: vec![],
             revealed: None,
+            revealed_bottom: None,
             game: false,
             visible: true,
             listening: false,
@@ -315,6 +322,7 @@ impl App {
             reveal: false,
             apps_at: None,
             apps_again: vec![],
+            pins_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             pending_helpers: vec![],
@@ -329,6 +337,7 @@ impl App {
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
+        os::apps::watch_taskbar_pins(a.link.post(|()| Msg::PinsChanged));
         a.refresh_apps();
         a.wallpaper();
         a.power();
@@ -596,8 +605,12 @@ impl App {
                 }
             }
             Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
-                    self.revealed = Some(s.m.id);
+                if let Some((id, bottom_edge)) = self.screens.iter().find_map(|s| (!self.covered.contains(&s.m.id)).then(|| self.hidden_edge_at_pointer(s).map(|b| (s.m.id, b))).flatten()) {
+                    if self.st.cfg.bar.style == BarStyle::Mac && bottom_edge {
+                        self.revealed_bottom = Some(id);
+                    } else {
+                        self.revealed = Some(id);
+                    }
                     self.look_around();
                 }
             }
@@ -608,6 +621,12 @@ impl App {
                 self.refresh_apps();
                 if let Some(ms) = self.apps_again.pop() {
                     self.after(Tick::Apps, ms);
+                }
+            }
+            Tick::Pins => {
+                jobs::pins(&self.link);
+                if let Some(ms) = self.pins_again.pop() {
+                    self.after(Tick::Pins, ms);
                 }
             }
             Tick::Files => {
@@ -970,6 +989,10 @@ impl App {
             Msg::AppsChanged => {
                 self.apps_changed(1200);
             }
+            Msg::PinsChanged => {
+                self.pins_again = vec![1500];
+                self.after(Tick::Pins, 350);
+            }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
                 st.apps.retain(|a| a.id != id);
@@ -996,6 +1019,7 @@ impl App {
                 st.shortcuts = v;
                 self.mend_pins();
                 self.windows();
+                crate::search::pins_changed(&mut self.st);
             }
             Msg::Name(exe, name) => {
                 st.names.insert(exe, name);
@@ -1261,10 +1285,21 @@ impl App {
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
         let c = &self.st.cfg;
-        wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
-        for s in &mut self.screens {
-            s.reserve(&self.st, on);
+        let can_reserve = c.general.replace_taskbar && !self.run.trial;
+        if c.bar.style == BarStyle::Mac {
+            let m = &c.bar.mac;
+            wins::FOLLOW.store(m.top_hide == Hide::Covered || m.dock_hide == Hide::Covered, Relaxed);
+            let top_on = m.top_reserve_space && m.top_hide == Hide::Never && can_reserve;
+            let bottom_on = m.dock_reserve_space && m.dock_hide == Hide::Never && can_reserve;
+            for s in &mut self.screens {
+                s.reserve_edges(&self.st, top_on, bottom_on);
+            }
+        } else {
+            wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
+            let on = c.bar.reserve_space && c.bar.hide == Hide::Never && can_reserve;
+            for s in &mut self.screens {
+                s.reserve_edges(&self.st, on, false);
+            }
         }
     }
 
@@ -1293,14 +1328,63 @@ impl App {
         self.st.selected = self.st.selected.min(self.st.results.len().saturating_sub(1));
     }
 
-    /// Exchange pins that cannot be started for the apps they stand for.
+    /// Explicitly pulls all current Windows taskbar pins into Smooth Bar (keeping user order).
+    pub fn sync_all_windows_pins(&mut self) {
+        let win_pins = os::apps::taskbar_pins();
+        self.st.taskbar_pins = win_pins.iter().map(|p| p.id.clone()).collect();
+        self.st.shortcuts = win_pins;
+        let apps: Vec<(&str, &str)> = self.st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
+        let mended = smooth_core::tasks::mend(&self.st.taskbar_pins, &self.st.shortcuts, &apps);
+        self.st.taskbar_pins.clone_from(&mended);
+        let mut custom = self.st.pins().to_vec();
+        let mut hidden = self.st.cfg.bar.hidden_apps.clone();
+        smooth_core::tasks::merge_windows_pins_all(&mut custom, &mut hidden, &mended);
+        self.set(|c| {
+            c.bar.pins = Some(custom);
+            c.bar.hidden_apps = hidden;
+            c.bar.synced_windows_pins = mended;
+        });
+        self.windows();
+        crate::search::pins_changed(&mut self.st);
+    }
+
+    /// Exchange pins that cannot be started for the apps they stand for, and merge Windows taskbar pin deltas.
     fn mend_pins(&mut self) {
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| smooth_core::tasks::mend(v, &st.shortcuts, &apps);
-        let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
+        let mut bar = st.cfg.bar.pins.as_deref().map(mend);
+        let start = st.cfg.bar.start_pins.as_deref().map(mend);
+        let raw_win_pins = st.taskbar_pins.clone();
         st.taskbar_pins = mend(&st.taskbar_pins);
-        self.set(|c| (c.bar.pins, c.bar.start_pins) = (bar, start));
+        let mut hidden = st.cfg.bar.hidden_apps.clone();
+        let mut synced = st.cfg.bar.synced_windows_pins.clone();
+        if !apps.is_empty() && !st.taskbar_pins.is_empty() {
+            let prev_synced = mend(&synced);
+            if let Some(custom_pins) = bar.as_mut() {
+                if !prev_synced.is_empty() {
+                    smooth_core::tasks::sync_windows_pin_delta(custom_pins, &mut hidden, &prev_synced, &st.taskbar_pins);
+                } else {
+                    let cfg_mtime = std::fs::metadata(file("config.toml")).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+                    let mended_with_mtime: Vec<(String, i64)> = raw_win_pins
+                        .iter()
+                        .zip(st.shortcuts.iter())
+                        .filter_map(|(raw_id, sc)| {
+                            let one = mend(std::slice::from_ref(raw_id));
+                            one.into_iter().next().map(|id| (id, sc.modified_unix_s))
+                        })
+                        .collect();
+                    smooth_core::tasks::bootstrap_windows_pins_since(custom_pins, &mut hidden, &mended_with_mtime, cfg_mtime);
+                }
+            }
+            synced = st.taskbar_pins.clone();
+        }
+        self.set(|c| {
+            c.bar.pins = bar;
+            c.bar.start_pins = start;
+            c.bar.hidden_apps = hidden;
+            c.bar.synced_windows_pins = synced;
+        });
     }
 
     /// Read the list of windows and match them with apps.
@@ -1370,10 +1454,27 @@ impl App {
         let front = wins::foreground();
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
+        self.reached_bottom.clear();
+        let is_mac = self.st.cfg.bar.style == BarStyle::Mac;
         for s in &self.screens {
-            let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
-            if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
-                self.reached.push(s.m.id);
+            if is_mac {
+                if self.st.cfg.bar.mac.top_hide == Hide::Covered {
+                    let top_r = s.top_area(&self.st);
+                    if self.st.wins.iter().any(|w| !w.minimized && wins::reaches(w.hwnd, s.m.id, top_r)) {
+                        self.reached.push(s.m.id);
+                    }
+                }
+                if self.st.cfg.bar.mac.dock_hide == Hide::Covered {
+                    let bot_r = s.bottom_area(&self.st);
+                    if self.st.wins.iter().any(|w| !w.minimized && wins::reaches(w.hwnd, s.m.id, bot_r)) {
+                        self.reached_bottom.push(s.m.id);
+                    }
+                }
+            } else {
+                let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
+                if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
+                    self.reached.push(s.m.id);
+                }
             }
             // What is in front on that screen decides, not only what has the keyboard.
             let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
@@ -1399,12 +1500,20 @@ impl App {
             }
             self.dirty |= topic::CLOCK;
         }
+        let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None);
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
-            let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
-            let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None);
+            let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && if is_mac { self.near_edge(s, false) } else { self.near(s) });
             if !near && !busy {
                 self.revealed = None;
+            } else {
+                self.after(Tick::Look, 400);
+            }
+        }
+        if let Some(m) = self.revealed_bottom {
+            let near = is_mac && !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near_edge(s, true));
+            if !near && !busy {
+                self.revealed_bottom = None;
             } else {
                 self.after(Tick::Look, 400);
             }
@@ -1414,35 +1523,54 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let is_mac = self.st.cfg.bar.style == BarStyle::Mac;
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
-            let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
+            let (away_top, away_bottom) = if is_mac {
+                (full || self.st.cfg.bar.mac.top_hide == Hide::Always || self.reached.contains(&id), full || self.st.cfg.bar.mac.dock_hide == Hide::Always || self.reached_bottom.contains(&id))
+            } else {
+                let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
+                (away, away)
+            };
             // It does not leave from under the pointer, except for something that is full screen.
-            if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
+            if away_top && !full && s.side_top == Side::Here && self.revealed.is_none() && if is_mac { self.near_edge(s, false) } else { self.near(s) } {
                 self.revealed = Some(id);
                 self.after(Tick::Look, 400);
             }
             let s = &self.screens[n];
-            let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
+            if is_mac && away_bottom && !full && s.side_bottom == Side::Here && self.revealed_bottom.is_none() && self.near_edge(s, true) {
+                self.revealed_bottom = Some(id);
+                self.after(Tick::Look, 400);
+            }
+            let s = &self.screens[n];
+            let my_panel = self.shown.panel.as_ref().filter(|p| p.monitor == id);
+            let panel_mid = my_panel.map(|p| in_the_middle(&p.what));
             let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
-            let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
+            let my_menu = self.shown.menu.as_ref().filter(|p| p.monitor == id);
             // A screenshot preview can float above the pill while the other islands stay hidden.
-            let shot = panel.is_some() && self.panel() == Some(&What::Shot);
+            let shot = panel_mid.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
-            let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
-            let side = Side::of(Scene {
-                away,
-                revealed: self.revealed == Some(id),
-                used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed || shot || self.news(full),
-            });
-            if s.side != side {
+            let pointed = s.side_top == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let middle = panel_mid == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id);
+            let (top_used, bottom_used) = if is_mac {
+                let panel_is_bottom = my_panel.is_some_and(|p| matches!(p.what, What::Start | What::Windows(_) | What::Widget(Island::Apps)) || p.from.cy() > s.ctx.h / 2.0);
+                let menu_is_bottom = my_menu.is_some_and(|p| p.from.cy() > s.ctx.h / 2.0);
+                (
+                    panel_mid == Some(false) && !shot && !panel_is_bottom || my_panel.is_none() && my_menu.is_some() && !menu_is_bottom,
+                    panel_mid == Some(false) && !shot && panel_is_bottom || my_panel.is_none() && my_menu.is_some() && menu_is_bottom,
+                )
+            } else {
+                let used = panel_mid == Some(false) && !shot || panel_mid.is_none() && my_menu.is_some();
+                (used, used)
+            };
+            let side_top = Side::of(Scene { away: away_top, revealed: self.revealed == Some(id), used: top_used, middle, news: pointed || shot || self.news(full) });
+            let side_bottom = if is_mac { Side::of(Scene { away: away_bottom, revealed: self.revealed_bottom == Some(id), used: bottom_used, middle, news: false }) } else { side_top };
+            if s.side_top != side_top || s.side_bottom != side_bottom {
                 let from = self.along(&self.screens[n]);
-                self.screens[n].step_aside(&self.st, self.motion, side, from);
+                self.screens[n].step_aside_edges(&self.st, self.motion, side_top, side_bottom, from);
                 self.dirty |= topic::CLOCK;
             }
             if pointed {
@@ -1467,24 +1595,51 @@ impl App {
             util::cursor()
         }
     }
+    /// Distance of pointer from the chosen screen edge (`bottom == true` for bottom edge, `false` for top).
+    pub fn depth_edge(&self, s: &Overlay, bottom: bool) -> Option<i32> {
+        let (x, y) = self.pointer();
+        (util::monitor_at(x, y) == s.m.id).then_some(if bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+    }
     /// How far the pointer is from the edge the bar is at, if it is on that screen.
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
-        let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.style == BarStyle::Mac {
-            (s.m.y + s.m.h - y).min(y - s.m.y)
-        } else if self.st.cfg.bar.edge == Edge::Bottom {
-            s.m.y + s.m.h - y
+        if self.st.cfg.bar.style == BarStyle::Mac {
+            let t = self.depth_edge(s, false)?;
+            let b = self.depth_edge(s, true)?;
+            Some(t.min(b))
         } else {
-            y - s.m.y
-        })
+            self.depth_edge(s, self.st.cfg.bar.edge == Edge::Bottom)
+        }
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
         let (x, y) = self.pointer();
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
     }
+    pub fn at_edge_side(&self, s: &Overlay, bottom: bool) -> bool {
+        self.depth_edge(s, bottom).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
+    }
     pub fn at_edge(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
+    }
+    /// If the pointer is currently touching a hidden edge of `s`, returns `Some(bottom_edge)`.
+    pub fn hidden_edge_at_pointer(&self, s: &Overlay) -> Option<bool> {
+        if self.st.cfg.bar.style == BarStyle::Mac {
+            if s.side_bottom != Side::Here && self.at_edge_side(s, true) {
+                Some(true)
+            } else if s.side_top != Side::Here && self.at_edge_side(s, false) {
+                Some(false)
+            } else {
+                None
+            }
+        } else if s.side != Side::Here && self.at_edge(s) {
+            Some(self.st.cfg.bar.edge == Edge::Bottom)
+        } else {
+            None
+        }
+    }
+    fn near_edge(&self, s: &Overlay, bottom: bool) -> bool {
+        let band = if bottom { 80.0 } else { 54.0 };
+        self.depth_edge(s, bottom).is_some_and(|d| (d as f32) < band * s.scale)
     }
     fn near(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
@@ -2048,12 +2203,25 @@ impl App {
                 self.open(p.what, Some(p.monitor), None);
             }
         }
-        if was.bar.mac.top_bar_backdrop != now.bar.mac.top_bar_backdrop {
+        if was.bar.mac.top_bar_backdrop != now.bar.mac.top_bar_backdrop || was.bar.mac.top_height != now.bar.mac.top_height {
+            self.reserve();
             self.after(Tick::Restyle, 0);
         }
         let g = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
+            (
+                g.replace_taskbar,
+                g.win_key,
+                g.alt_tab,
+                g.media_keys,
+                g.clips_key && c.feeds.clipboard,
+                c.bar.reserve_space,
+                c.bar.hide,
+                c.bar.mac.top_hide,
+                c.bar.mac.top_reserve_space,
+                c.bar.mac.dock_hide,
+                c.bar.mac.dock_reserve_space,
+            )
         };
         if g(&was) != g(&now) {
             self.take_over();

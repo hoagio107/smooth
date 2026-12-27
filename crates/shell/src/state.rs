@@ -162,6 +162,7 @@ pub enum Act {
     NewWindow(String),
     Pin(String),
     Unpin(String),
+    SyncWindowsPins,
     StartPin(String, bool),
     Uninstall(String),
     HideApp(String),
