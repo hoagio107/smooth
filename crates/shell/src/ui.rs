@@ -50,6 +50,7 @@ pub mod g {
     pub const SUN: char = '\u{E706}';
     pub const NIGHT: char = '\u{F08C}';
     pub const TIMER: char = '\u{E916}';
+    pub const ALARM: char = '\u{E917}';
     pub const CLOCK: char = '\u{E823}';
     pub const CPU: char = '\u{E950}';
     pub const MEMORY: char = '\u{EEA0}';
@@ -75,6 +76,11 @@ pub mod g {
     pub const WINDOW: char = '\u{E8A7}';
     pub const FOCUS: char = '\u{F272}';
     pub const TODO: char = '\u{E9D5}';
+    pub const FLAG: char = '\u{E7C1}';
+    pub const TAG: char = '\u{E8EC}';
+    pub const REPEAT: char = '\u{E8EE}';
+    pub const LIST: char = '\u{E8FD}';
+    pub const INBOX: char = '\u{E8F1}';
     pub const STASH: char = '\u{F0E3}';
     pub const BOLT: char = '\u{E945}';
     pub const SCREEN: char = '\u{E7F4}';
@@ -153,6 +159,23 @@ impl PartialEq for Drawn {
     }
 }
 
+/// Which in-page floating overlay layer to render on its own animated compositor visual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupKind {
+    NotoQaCard,
+    NotoQaSub(crate::nototasks::QaSub),
+}
+
+/// An animated in-page floating layer (pops in/out with GPU spring scale + slide + fade).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopupSpec {
+    pub key: String,
+    pub kind: PopupKind,
+    pub rect: Rect,
+    /// Origin point in page coordinates from which the popup scales/slides in.
+    pub origin: (f32, f32),
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -169,6 +192,8 @@ pub struct Out {
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
+    /// Animated in-page popup layers painted above chrome and below hover/caret.
+    pub popups: Vec<PopupSpec>,
 }
 
 pub struct Ui<'a, 'p> {

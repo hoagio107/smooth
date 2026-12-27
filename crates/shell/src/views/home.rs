@@ -12,9 +12,17 @@ const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
 
-fn tabs(st: &State) -> Vec<Tab> {
+fn split_has(st: &State, kind: smooth_core::config::PanelKind) -> bool {
     let h = &st.cfg.home;
-    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
+    (h.pill_panel == kind || h.clock_panel == kind) && (h.pill_panel == smooth_core::config::PanelKind::Home || h.clock_panel == smooth_core::config::PanelKind::Home)
+}
+
+fn tabs(st: &State) -> Vec<Tab> {
+    use smooth_core::config::PanelKind;
+    let h = &st.cfg.home;
+    let hide_todo = split_has(st, PanelKind::NotoTasks);
+    let hide_notes = split_has(st, PanelKind::Notifications);
+    [(h.stash, Tab::Stash), (h.todo && !hide_todo, Tab::Todo), (h.notifications && !hide_notes, Tab::Notes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 /// The tab on show; the chosen one may have been switched off.
 fn tab(st: &State) -> Option<Tab> {
@@ -38,22 +46,45 @@ fn agenda_height(st: &State) -> f32 {
     }
 }
 
+pub(super) fn calendar_height(st: &State) -> f32 {
+    34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0
+}
+
+pub(super) fn apply_pill_height(st: &State, ctx: Ctx, natural: f32) -> f32 {
+    use smooth_core::config::{BarStyle, PanelHeight};
+    let reserve = if st.cfg.bar.style == BarStyle::Mac { 116.0 } else { 24.0 };
+    let max_h = (ctx.h - reserve).max(240.0);
+    let target = match st.cfg.home.pill_height {
+        PanelHeight::Auto => natural,
+        PanelHeight::Half => natural.max(ctx.h * 0.50),
+        PanelHeight::Tall => natural.max(ctx.h * 0.80),
+        PanelHeight::Full => max_h,
+    };
+    target.min(max_h)
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+    use smooth_core::config::PanelKind;
     let h = &st.cfg.home;
     let mut y = PAD + 50.0 + 12.0;
     if h.media && st.track.is_some() {
         y += 116.0 + 10.0;
     }
-    if h.timer {
+    let show_timer = h.timer && !split_has(st, PanelKind::NotoTasks);
+    if show_timer {
         y += 52.0 + 10.0;
     }
     if tab(st).is_some() {
         y += 36.0 + 10.0 + LIST + 10.0;
     }
-    if h.calendar {
-        y += 34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
+    let show_cal = h.calendar && !split_has(st, PanelKind::NotoTasks) && !split_has(st, PanelKind::Calendar);
+    if show_cal {
+        y += calendar_height(st) + PAD - 4.0;
+    } else {
+        y += PAD - 10.0;
     }
-    (W, y.min(ctx.h - 24.0))
+    let height = if h.pill_panel == PanelKind::Home { apply_pill_height(st, ctx, y) } else { y.min(ctx.h - 24.0) };
+    (W, height)
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -82,10 +113,18 @@ pub fn draw(ui: &mut Ui) {
         media(ui, a.cut_top(116.0));
         a.cut_top(10.0);
     }
-    if h.timer {
+    if h.timer && !split_has(st, smooth_core::config::PanelKind::NotoTasks) {
         timer(ui, a.cut_top(52.0));
         a.cut_top(10.0);
     }
+    let show_cal = h.calendar && !split_has(st, smooth_core::config::PanelKind::NotoTasks) && !split_has(st, smooth_core::config::PanelKind::Calendar);
+    let cal_rect = if show_cal {
+        let r = a.cut_bottom(calendar_height(st));
+        a.cut_bottom(10.0);
+        Some(r)
+    } else {
+        None
+    };
     if let Some(on) = tab(st) {
         let items: Vec<_> = tabs(st)
             .into_iter()
@@ -100,8 +139,7 @@ pub fn draw(ui: &mut Ui) {
             .collect();
         ui.segments(a.cut_top(36.0), &items);
         a.cut_top(10.0);
-        let mut list = a.cut_top(LIST);
-        a.cut_top(10.0);
+        let mut list = a;
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
@@ -123,8 +161,8 @@ pub fn draw(ui: &mut Ui) {
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
         }
     }
-    if h.calendar {
-        calendar(ui, a);
+    if let Some(r) = cal_rect {
+        draw_calendar(ui, r);
     }
 }
 
@@ -308,25 +346,33 @@ pub fn body(ui: &mut Ui) {
             }
         }
         Tab::Notes => {
-            for n in &st.notes {
-                let mut r = a.cut_top(h);
-                let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id));
-                r.cut_left(8.0);
-                ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
-                r.cut_left(10.0);
-                ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
-                ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
-                ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
-                let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
-                ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
-            }
-            ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+            draw_notes_body(ui, a);
         }
     }
 }
 
-fn calendar(ui: &mut Ui, mut a: Rect) {
+pub(super) const NOTE_ROW_H: f32 = 62.0;
+
+pub(super) fn draw_notes_body(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let h = NOTE_ROW_H;
+    for n in &st.notes {
+        let mut r = a.cut_top(h);
+        let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
+        ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id));
+        r.cut_left(8.0);
+        ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
+        r.cut_left(10.0);
+        ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
+        ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
+        ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
+        let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
+        ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+    }
+    ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+}
+
+pub(super) fn draw_calendar(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let monday = st.cfg.general.week_starts_monday;
     let today = st.today();
@@ -403,4 +449,45 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     a.cut_top(8.0);
     let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
     ui.field(a.cut_top(40.0), Field::Agenda, hint, Some(g::ADD), 13.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::config::{PanelHeight, PanelKind};
+
+    #[test]
+    fn pill_height_setting_scales_home_popover_across_50_80_100_vh() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.home.pill_panel = PanelKind::Home;
+        st.cfg.home.clock_panel = PanelKind::NotoTasks;
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+
+        let h_auto = size(&st, ctx).1;
+        st.cfg.home.pill_height = PanelHeight::Half;
+        let h_50 = size(&st, ctx).1;
+        st.cfg.home.pill_height = PanelHeight::Tall;
+        let h_80 = size(&st, ctx).1;
+        st.cfg.home.pill_height = PanelHeight::Full;
+        let h_100 = size(&st, ctx).1;
+
+        assert!(h_auto < 540.0, "Auto stays compact ({h_auto})");
+        assert!((h_50 - 540.0).abs() < 1.0, "50% should be 540px, got {h_50}");
+        assert!((h_80 - 864.0).abs() < 1.0, "80% should be 864px, got {h_80}");
+        assert!(h_100 >= 1000.0 && h_100 <= ctx.h - 24.0, "100% should fill viewport safely, got {h_100}");
+    }
+
+    #[test]
+    fn home_hides_timer_when_nototasks_popover_is_enabled() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.home.calendar = false;
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+
+        let h_default = size(&st, ctx).1;
+        st.cfg.home.clock_panel = PanelKind::NotoTasks;
+        let h_split = size(&st, ctx).1;
+        assert!((h_default - h_split - 62.0).abs() < 1.0, "Home should drop the 52+10px timer card when NotoTasks is active");
+    }
 }

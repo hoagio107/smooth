@@ -5,10 +5,10 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, BarStyle, Count, Detail, DiskShows, Island, PanelKind};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
-use smooth_core::i18n::{plural, tr, weekday_short};
+use smooth_core::i18n::{month, plural, tr, weekday_short};
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
@@ -63,6 +63,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
         Pill::Toast => 62.0,
+        _ if st.cfg.bar.style == BarStyle::Mac => H,
         _ => PILL_H,
     }
 }
@@ -76,7 +77,14 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
+        let compact_stat = st.cfg.bar.compact_stats && matches!(i, Island::Memory | Island::Cpu | Island::Disk);
+        s.tip = if i == Island::Ai && st.cfg.ai.detail == Detail::Rings {
+            Some(s.detail.clone())
+        } else if compact_stat && !s.detail.is_empty() {
+            Some(format!("{} · {}", whole.0, s.detail))
+        } else {
+            None
+        };
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -97,14 +105,38 @@ fn detail(st: &State, i: Island) -> String {
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
             what + &all.join(", ")
         }
+        Island::Clock => {
+            let day = Date::of(st.now);
+            format!("{}, {}", smooth_core::i18n::long_date(day), st.clock(minutes(st.now)))
+        }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
         _ => String::new(),
+    }
+}
+
+pub fn panel_what(kind: PanelKind) -> What {
+    match kind {
+        PanelKind::Home => What::Home,
+        PanelKind::NotoTasks => What::NotoTasks,
+        PanelKind::Notifications => What::Notifications,
+        PanelKind::Calendar => What::Calendar,
+    }
+}
+
+pub fn panel_label(kind: PanelKind) -> &'static str {
+    match kind {
+        PanelKind::Home => tr("Home"),
+        PanelKind::NotoTasks => "NotoTasks",
+        PanelKind::Notifications => tr("Notifications"),
+        PanelKind::Calendar => tr("Calendar"),
     }
 }
 
 /// Islands that are one big button: what they are called and what they open.
 fn whole(st: &State, i: Island) -> Option<(String, Act)> {
     let w = |s: &'static str| Some((tr(s).to_string(), Act::Toggle(What::Widget(i))));
+    let pill_what = panel_what(st.cfg.home.pill_panel);
+    let pill_label = panel_label(st.cfg.home.pill_panel);
     match i {
         Island::Pill => Some(match st.pill() {
             Pill::Toast => {
@@ -120,12 +152,12 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             }
             Pill::Agents => match st.busy_agents()[..] {
                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
-                _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
+                _ => ("T3 Code".into(), st.t3().map_or_else(|| Act::Toggle(pill_what.clone()), |a| Act::App(a.id.clone()))),
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
-            Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
-            _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
+            Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(pill_what)),
+            _ => (pill_label.to_string(), Act::Toggle(pill_what)),
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
@@ -135,6 +167,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Clock => Some((panel_label(st.cfg.home.clock_panel).to_string(), Act::Toggle(panel_what(st.cfg.home.clock_panel)))),
         Island::Status | Island::Apps | Island::Tray => None,
     }
 }
@@ -183,6 +216,12 @@ fn gauge(f: &mut Flow, v: f32, glyph: char) {
         ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, v, load_color(&c, v), c.track);
         ui.p.icon(glyph, r, 10.0, c.dim);
     });
+}
+fn compact_gauge(f: &mut Flow, v: f32, glyph: char) {
+    let pad = (f.h - 24.0) / 2.0;
+    f.x = pad;
+    gauge(f, v, glyph);
+    f.x += pad;
 }
 
 pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
@@ -255,6 +294,22 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
 }
 
+fn lunar_clock(f: &mut Flow, st: &State, day: Date) {
+    let c = f.c;
+    let time = st.clock(minutes(st.now));
+    let sample = st.clock(20 * 60);
+    f.sized(&time, &sample, 19.0, 700, c.text);
+    f.gap(8.0);
+    let top = format!("{}, {:02}/{:02}", weekday_short(day.weekday()).trim_end_matches('.'), day.d, day.m);
+    let bot = smooth_core::lunar::format_short(day);
+    let w = f.sh.measure(&top, 11.0, 500, None).0.max(f.sh.measure(&bot, 11.0, 400, None).0).ceil() + 2.0;
+    f.add(w, |ui, r| {
+        let mid = r.cy();
+        ui.text(&top, rect(r.x, mid - 14.0, r.w, 14.0), 11.0, 500, c.text);
+        ui.text(&bot, rect(r.x, mid, r.w, 14.0), 11.0, 400, c.dim);
+    });
+}
+
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
@@ -262,6 +317,20 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
+        Island::Clock => {
+            f.gap(12.0);
+            if st.cfg.general.lunar_clock {
+                lunar_clock(f, st, day);
+            } else {
+                let short_month: String = month(day.m).chars().take(3).collect();
+                let date_part = format!("{} {} {}", weekday_short(day.weekday()).trim_end_matches('.'), day.d, short_month);
+                f.text(&date_part, 13.0, 500, c.text);
+                f.gap(7.0);
+                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.0, 600, c.text);
+            }
+            f.gap(12.0);
+            return;
+        }
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -304,12 +373,20 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
                 }
             });
-            let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
-            chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
-                f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                f.gap(7.0);
-                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
-            });
+            if !(st.cfg.bar.style == BarStyle::Mac && st.cfg.bar.mac.split_clock) {
+                let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
+                let clock_what = panel_what(st.cfg.home.clock_panel);
+                let clock_label = panel_label(st.cfg.home.clock_panel);
+                chunk(f, clock_label, now, Act::Toggle(clock_what), &mut |f| {
+                    if st.cfg.general.lunar_clock {
+                        lunar_clock(f, st, day);
+                    } else {
+                        f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+                        f.gap(7.0);
+                        f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+                    }
+                });
+            }
             f.gap(6.0);
             return;
         }
@@ -320,6 +397,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Memory => {
             let s = &st.stats;
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
+            if st.cfg.bar.compact_stats {
+                compact_gauge(f, v, g::MEMORY);
+                return;
+            }
             gauge(f, v, g::MEMORY);
             f.gap(8.0);
             f.sized(&percent(v), "88%", 13.0, 600, c.text);
@@ -328,6 +409,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Cpu => {
             let v = st.stats.cpu;
+            if st.cfg.bar.compact_stats {
+                compact_gauge(f, v, g::CPU);
+                return;
+            }
             f.icon(g::CPU, 15.0, c.dim);
             f.gap(7.0);
             f.sized(&percent(v), "88%", 13.0, 600, c.text);
@@ -342,9 +427,22 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
+            let v = match st.cfg.bar.disk {
+                DiskShows::Free => {
+                    if d.total > 0 {
+                        1.0 - d.free as f32 / d.total as f32
+                    } else {
+                        0.0
+                    }
+                }
+                DiskShows::Activity => d.busy,
+            };
+            if st.cfg.bar.compact_stats {
+                compact_gauge(f, v, g::DISK);
+                return;
+            }
             match st.cfg.bar.disk {
                 DiskShows::Free => {
-                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
                     gauge(f, v, g::DISK);
                     f.gap(8.0);
                     f.text(&bytes(d.free), 13.0, 600, c.text);
@@ -352,7 +450,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.text(tr("free"), 12.5, 400, c.dim);
                 }
                 DiskShows::Activity => {
-                    gauge(f, d.busy, g::DISK);
+                    gauge(f, v, g::DISK);
                     f.gap(8.0);
                     f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
                 }
@@ -469,7 +567,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
-            let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+            let s = ui.spot(r.inset(1.0, 2.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
             s.drag = Some(t.id.clone());
@@ -766,10 +864,40 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use smooth_compose::Gfx;
+
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+
+    #[test]
+    fn compact_stats_renders_circular_islands_for_disk_memory_and_cpu() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        let sh = Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+
+        for island in [Island::Disk, Island::Memory, Island::Cpu] {
+            let (w, h) = size(&st, &sh, ctx, island);
+            assert!(w > H, "{island:?} default width should include text/chart, got {w}");
+            assert_eq!(h, H);
+        }
+
+        st.cfg.bar.compact_stats = true;
+        for island in [Island::Disk, Island::Memory, Island::Cpu] {
+            assert_eq!(size(&st, &sh, ctx, island), (H, H), "{island:?} compact mode should be circular");
+        }
+    }
+
+    #[test]
+    fn pill_and_clock_bind_to_independent_panels() {
+        assert_eq!(panel_what(PanelKind::Home), What::Home);
+        assert_eq!(panel_what(PanelKind::NotoTasks), What::NotoTasks);
+        assert_eq!(panel_what(PanelKind::Notifications), What::Notifications);
+        assert_eq!(panel_what(PanelKind::Calendar), What::Calendar);
     }
 }

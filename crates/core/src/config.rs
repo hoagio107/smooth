@@ -16,6 +16,17 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(BarStyle { Smooth, Mac });
+choice!(StatsPosition { Inline, Left, Right });
+choice!(MacZone { Left, Center, Right });
+choice!(
+    /// Which independent panel a bar button (the Pill or Date & Clock) opens.
+    PanelKind { Home, NotoTasks, Notifications, Calendar }
+);
+choice!(
+    /// Height preset for the Pill's popover (`Auto`, `50%`, `80%`, or `100%` of viewport height).
+    PanelHeight { Auto, Half, Tall, Full }
+);
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -94,6 +105,7 @@ impl Engine {
 #[serde(rename_all = "kebab-case")]
 pub enum Island {
     Status,
+    Clock,
     Pill,
     Apps,
     Memory,
@@ -129,6 +141,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub optimize: OptimizeConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,6 +157,8 @@ pub struct General {
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
     pub clock: Clock,
+    /// Show large time beside short date and Vietnamese lunar date.
+    pub lunar_clock: bool,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -164,11 +179,31 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
+    pub pill_shadow: bool,
+    pub pill_border: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacConfig {
+    pub clock_zone: MacZone,
+    pub pill_zone: MacZone,
+    pub stats_zone: MacZone,
+    pub status_zone: MacZone,
+    pub top_bar_backdrop: bool,
+    pub split_clock: bool,
+}
+
+impl Default for MacConfig {
+    fn default() -> Self {
+        Self { clock_zone: MacZone::Center, pill_zone: MacZone::Right, stats_zone: MacZone::Left, status_zone: MacZone::Right, top_bar_backdrop: true, split_clock: true }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
+    pub style: BarStyle,
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
@@ -179,6 +214,16 @@ pub struct Bar {
     pub hide: Hide,
     /// Only while the bar never hides.
     pub reserve_space: bool,
+    /// Full-width solid strip behind the bar islands.
+    pub backdrop: bool,
+    /// Show Disk, Memory and Processor as compact circular gauges without text.
+    pub compact_stats: bool,
+    /// Where Disk, Memory, Processor and Network sit in Smooth layout.
+    pub stats_position: StatsPosition,
+    /// Where Clock, Status (Wi-Fi, volume, weather) and Tray sit in Smooth layout.
+    pub status_position: StatsPosition,
+    /// Customisable zones for the Mac top bar + bottom dock style.
+    pub mac: MacConfig,
     /// App icon size in device-independent pixels.
     pub icon_size: f32,
     pub magnify: bool,
@@ -215,7 +260,61 @@ impl Bar {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OptimizeConfig {
+    /// Show the Optimize bar and service controls inside the Memory & Processor popovers.
+    pub show_in_stats: bool,
+    /// Trim idle working-set RAM of user-owned background processes on Optimize.
+    pub trim_ram: bool,
+    /// Apply Windows 11 Efficiency Mode (EcoQoS) to background user processes on Optimize.
+    pub efficiency_mode: bool,
+    /// Stop orphan helper/updater processes when their main app has no open windows.
+    pub clean_helpers: bool,
+    /// Automatically clean user-level helpers shortly after their watched main app closes.
+    pub auto_clean_on_close: bool,
+    /// Stop Print Spooler (`Spooler`) on Optimize (prompts UAC once if running).
+    pub stop_spooler: bool,
+    /// Stop browser/app updater services (`gupdate`, `edgeupdate`, `AdobeARMservice`) on Optimize.
+    pub stop_updaters: bool,
+    /// Stop Windows Search (`WSearch`) on Optimize.
+    pub stop_search: bool,
+    /// Show individual Start/Stop service pills inside the Memory & Processor popovers.
+    pub show_service_controls: bool,
+    /// Use Argus as the integrated Task Manager across Smooth (bar menu, Search, and stats popovers).
+    pub use_argus: bool,
+    /// Show a one-click End task button beside non-protected processes in Memory & Processor popovers.
+    pub stats_end_task: bool,
+    /// User-defined helper rules (`"app.exe -> helper.exe"` or `"helper.exe"`).
+    pub custom_helpers: Vec<String>,
+    /// User-defined Windows service names (e.g. `"Fax"`, `"DiagTrack"`).
+    pub custom_services: Vec<String>,
+}
+
+impl Default for OptimizeConfig {
+    fn default() -> Self {
+        Self {
+            show_in_stats: false,
+            trim_ram: true,
+            efficiency_mode: true,
+            clean_helpers: true,
+            auto_clean_on_close: false,
+            stop_spooler: true,
+            stop_updaters: true,
+            stop_search: false,
+            show_service_controls: true,
+            use_argus: false,
+            stats_end_task: false,
+            custom_helpers: vec![],
+            custom_services: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Home {
+    pub pill_panel: PanelKind,
+    pub clock_panel: PanelKind,
+    pub pill_height: PanelHeight,
     pub media: bool,
     pub timer: bool,
     pub stash: bool,
@@ -298,6 +397,7 @@ impl Default for General {
             media_keys: true,
             clips_key: true,
             clock: Clock::Auto,
+            lunar_clock: false,
             week_starts_monday: true,
             welcomed: false,
             updates: true,
@@ -316,6 +416,8 @@ impl Default for Look {
             speed: MotionSpeed::Normal,
             marquee: true,
             album_colour: true,
+            pill_shadow: true,
+            pill_border: true,
         }
     }
 }
@@ -323,6 +425,7 @@ impl Default for Bar {
     fn default() -> Self {
         use Island::*;
         Self {
+            style: BarStyle::Smooth,
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
@@ -330,6 +433,11 @@ impl Default for Bar {
             floating_panels: false,
             hide: Hide::Never,
             reserve_space: true,
+            backdrop: false,
+            compact_stats: false,
+            stats_position: StatsPosition::Inline,
+            status_position: StatsPosition::Inline,
+            mac: MacConfig::default(),
             icon_size: 26.0,
             magnify: true,
             middle_click_closes: false,
@@ -345,7 +453,18 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self {
+            pill_panel: PanelKind::Home,
+            clock_panel: PanelKind::Home,
+            pill_height: PanelHeight::Auto,
+            media: true,
+            timer: true,
+            stash: true,
+            todo: true,
+            notifications: true,
+            calendar: true,
+            focus_minutes: 25,
+        }
     }
 }
 impl Default for WeatherCfg {
@@ -419,6 +538,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            optimize: section(&t, "optimize"),
         };
         c.repair();
         c

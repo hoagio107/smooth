@@ -68,6 +68,12 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// NotoTasks `tasks.json` or active workspace manifest changed on disk.
+    NotoTasksChanged(bool),
+    /// System optimization completed (manual or automatic closed-app helper cleanup).
+    Optimized(smooth_core::optimize::OptimizeReport, Vec<smooth_core::optimize::ServiceState>),
+    /// Managed Windows services status refreshed (and whether a UAC prompt was cancelled).
+    Services(Vec<smooth_core::optimize::ServiceState>, bool),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -477,6 +483,46 @@ pub fn choose_icon(link: &Link, id: String) {
     thread("icon", move || {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
+        }
+    });
+}
+
+/// Read-only status query of managed Windows services (no Admin required).
+pub fn query_services(link: &Link, cfg: smooth_core::config::OptimizeConfig) {
+    let link = link.clone();
+    thread("services", move || {
+        let svcs = os::optimize::query_services(&cfg);
+        link.send(Msg::Services(svcs, false));
+    });
+}
+
+/// Runs the 1-click Optimize flow off the UI thread.
+pub fn run_optimize(link: &Link, cfg: smooth_core::config::OptimizeConfig, open_exes: Vec<String>) {
+    let link = link.clone();
+    thread("optimize", move || {
+        let (report, svcs) = os::optimize::run_optimize(&cfg, &open_exes);
+        link.send(Msg::Optimized(report, svcs));
+    });
+}
+
+/// Starts or stops one or more validated managed Windows services in a single UAC prompt.
+pub fn set_services_running(link: &Link, cfg: smooth_core::config::OptimizeConfig, names: Vec<String>, start: bool) {
+    let link = link.clone();
+    thread("toggle services", move || {
+        let (svcs, cancelled) = os::optimize::set_services_running(&cfg, &names, start);
+        link.send(Msg::Services(svcs, cancelled));
+    });
+}
+
+/// Automatically cleans user-level helpers after their watched main app closed (zero UAC).
+pub fn auto_clean_helpers(link: &Link, cfg: smooth_core::config::OptimizeConfig, helpers: Vec<String>) {
+    let link = link.clone();
+    thread("auto clean", move || {
+        let stopped = os::optimize::clean_helpers_only(&helpers);
+        if stopped > 0 {
+            let report = smooth_core::optimize::OptimizeReport { helpers_stopped: stopped, automatic: true, ..Default::default() };
+            let svcs = os::optimize::query_services(&cfg);
+            link.send(Msg::Optimized(report, svcs));
         }
     });
 }

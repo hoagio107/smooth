@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Home,
+    NotoTasks,
+    Notifications,
+    Calendar,
     Start,
     Code,
     /// What was copied, to choose from.
@@ -101,6 +104,11 @@ pub enum Tab {
 pub enum Field {
     Search,
     Todo,
+    NotoTask,
+    NotoDesc,
+    NotoSubtask,
+    NotoTagSearch,
+    NotoProjSearch,
     Agenda,
     Timer,
     WifiPassword,
@@ -114,6 +122,8 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    OptimizeHelper,
+    OptimizeService,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +170,8 @@ pub enum Act {
     CloseApp(String),
     EndTask(String),
     EndProcess(u32),
+    EndProcesses(Vec<u32>),
+    OpenTaskManager,
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
@@ -179,6 +191,18 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
+    NotoTab(crate::nototasks::NotoTab),
+    NotoDay(Date),
+    NotoMonth,
+    NotoToggleCompleted,
+    NotoTaskToggle(String),
+    NotoTaskDelete(String),
+    NotoHabitToggle(String),
+    NotoHabitInc(String, i32),
+    NotoFocusSelect(Option<String>),
+    NotoFocusStartTask(String),
+    NotoFocusPickerToggle,
+    NotoQa(crate::nototasks::QaAct),
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
@@ -218,6 +242,9 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    Optimize,
+    RestoreServices(Vec<String>),
+    ToggleService(String, bool),
     Quit,
     RestartExplorer,
 }
@@ -374,6 +401,9 @@ pub struct State {
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    pub optimizing: bool,
+    pub services: Vec<smooth_core::optimize::ServiceState>,
+    pub last_optimize: Option<smooth_core::optimize::OptimizeReport>,
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
@@ -390,6 +420,7 @@ pub struct State {
     pub events: Vec<Event>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
+    pub noto: crate::nototasks::NotoTasksStore,
     pub stash: Stash,
     pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
@@ -421,6 +452,8 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub argus_exe: Option<String>,
+    pub argus_replaces_taskmgr: bool,
 }
 
 impl State {
@@ -463,6 +496,9 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            optimizing: false,
+            services: vec![],
+            last_optimize: None,
             notes: vec![],
             notes_denied: false,
             toast: None,
@@ -475,6 +511,7 @@ impl State {
             events: vec![],
             own: vec![],
             todos: vec![],
+            noto: crate::nototasks::NotoTasksStore::empty(Date::of(now)),
             stash: Default::default(),
             screen: Default::default(),
             accounts: vec![],
@@ -501,6 +538,8 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            argus_exe: None,
+            argus_replaces_taskmgr: false,
         }
     }
     pub fn today(&self) -> Date {

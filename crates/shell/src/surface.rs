@@ -3,7 +3,7 @@
 use crate::state::{Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{fade, go, scale, slide, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -229,7 +229,9 @@ pub const STEP: f32 = 6.0;
 pub struct Page {
     root: ContainerVisual,
     above: ContainerVisual,
+    overlays: ContainerVisual,
     chrome: Layer,
+    popups: Vec<(String, Rect, Layer)>,
     size: Rect,
     body: Option<Body>,
     hover: Option<Frame>,
@@ -250,15 +252,18 @@ pub struct Page {
 impl Page {
     fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
         let c = &cx.gfx.compositor;
-        let (root, above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let (root, above, overlays) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let chrome = cx.gfx.layer()?;
         root.Children()?.InsertAtTop(&chrome.visual)?;
+        root.Children()?.InsertAtTop(&overlays)?;
         glass.content.Children()?.InsertAtTop(&root)?;
         glass.above.Children()?.InsertAtTop(&above)?;
         Ok(Page {
             root,
             above,
+            overlays,
             chrome,
+            popups: vec![],
             size: Rect::default(),
             body: None,
             hover: None,
@@ -309,6 +314,7 @@ impl Page {
             views::draw(&mut ui, w);
             out = ui.out;
         })?;
+        self.paint_popups(cx, at, &mut out)?;
         self.out = out;
         self.parts(cx)?;
         self.sprites(cx)?;
@@ -349,6 +355,81 @@ impl Page {
             self.hover(cx, None)?;
             self.focus(cx, w, None)?;
         }
+        Ok(())
+    }
+
+    /// Paints in-page floating popup layers (e.g. NotoTasks Add New Task card & sub-popovers)
+    /// onto dedicated compositor visuals so they spring pop-in on `+`/open and pop-out on `×`/close.
+    fn paint_popups(&mut self, cx: &Cx, at: Rect, out: &mut Out) -> Result<()> {
+        let specs = std::mem::take(&mut out.popups);
+        if specs.is_empty() && self.popups.is_empty() {
+            return Ok(());
+        }
+        const PAD: f32 = 8.0;
+        let k = cx.scale;
+        let okids = self.overlays.Children()?;
+        let mut old = std::mem::take(&mut self.popups);
+        let mut next = Vec::with_capacity(specs.len());
+
+        for spec in specs {
+            let pr = spec.rect.inset(-PAD, -PAD);
+            let existing = old.iter().position(|(key, _, _)| *key == spec.key).map(|i| old.remove(i));
+            let (fresh, old_rect, l) = match existing {
+                Some((_, r, l)) => (false, Some(r), l),
+                None => {
+                    let l = cx.gfx.layer()?;
+                    okids.InsertAtTop(&l.visual)?;
+                    (true, None, l)
+                }
+            };
+            // Snap popup origin to exact physical pixels so visual offset and internal Direct2D
+            // translation cancel to 0.0 px (preventing sub-pixel text blur).
+            let (ox, oy) = ((pr.x * k).round(), (pr.y * k).round());
+            let mut sub_out = Out::default();
+            l.paint(pr.w.max(1.0), pr.h.max(1.0), k, |p| {
+                p.inner(rect(-ox / k, -oy / k, at.w, at.h), |p| {
+                    let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    views::nototasks_qa::draw_popup(&mut ui, spec.kind, spec.rect);
+                    sub_out = ui.out;
+                })
+            })?;
+            out.spots.extend(sub_out.spots);
+            out.edits.extend(sub_out.edits);
+            if sub_out.caret.is_some() {
+                out.caret = sub_out.caret;
+            }
+            let cx_pt = ((spec.origin.0 * k - ox).round()).clamp(0.0, (pr.w * k).ceil());
+            let cy_pt = ((spec.origin.1 * k - oy).round()).clamp(0.0, (pr.h * k).ceil());
+            l.visual.SetCenterPoint(Vector3 { X: cx_pt, Y: cy_pt, Z: 0.0 })?;
+            if fresh {
+                l.visual.SetOffset(Vector3 { X: ox, Y: oy, Z: 0.0 })?;
+                let time = cx.motion.popover();
+                if !time.is_zero() {
+                    let anim_time = if cx.motion.panel().is_some() { time.max(Duration::from_millis(210)) } else { time };
+                    fade(&l.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+                    zoom(&l.visual, Some(0.92), 1.0, anim_time)?;
+                    slide(&l.visual, h!("Offset.Y"), Some(oy + (14.0 * k).round()), oy, anim_time)?;
+                }
+            } else if old_rect != Some(spec.rect) {
+                let move_time = if cx.motion.reduced { Duration::ZERO } else { Duration::from_millis(160) };
+                slide(&l.visual, h!("Offset.X"), None, ox, move_time)?;
+                slide(&l.visual, h!("Offset.Y"), None, oy, move_time)?;
+            }
+            next.push((spec.key, spec.rect, l));
+        }
+
+        let out_time = cx.motion.popover().mul_f32(0.8);
+        for (_, _, old_l) in old {
+            let v: Visual = old_l.visual.cast()?;
+            if out_time.is_zero() {
+                let _ = okids.Remove(&v);
+            } else {
+                fade(&v, None, 0.0, out_time, Duration::ZERO)?;
+                zoom(&v, None, 0.92, out_time)?;
+                self.gone.push((self.overlays.clone(), v, Instant::now() + out_time));
+            }
+        }
+        self.popups = next;
         Ok(())
     }
 
@@ -527,7 +608,7 @@ impl Page {
 
     /// The side of a picture that is towards the edge of the screen.
     fn ground(&self, cx: &Cx, h: f32) -> f32 {
-        if cx.st.cfg.bar.edge == Edge::Bottom {
+        if crate::layout::island_edge(cx.st, smooth_core::config::Island::Apps) == Edge::Bottom {
             h
         } else {
             0.0
@@ -536,7 +617,7 @@ impl Page {
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
         let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
-        let up = if cx.st.cfg.bar.edge == Edge::Bottom { cx.scale } else { -cx.scale };
+        let up = if crate::layout::island_edge(cx.st, smooth_core::config::Island::Apps) == Edge::Bottom { cx.scale } else { -cx.scale };
         let v: Visual = l.visual.cast()?;
         match p {
             _ if cx.motion.reduced => Ok(()),
@@ -550,7 +631,7 @@ impl Page {
     }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
+        let down = if crate::layout::island_edge(cx.st, smooth_core::config::Island::Apps) == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
         for l in self.sprites.values().filter(|l| l.sprite.magnify) {
             let Some((_, p)) = &l.pic else { continue };
             let far = (l.sprite.r.cx() - x).abs();
@@ -590,7 +671,7 @@ impl Page {
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
             (Place::Body(_), Some(b)) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll),
-            _ => (self.root.clone(), self.chrome.visual.cast()?, x, y),
+            _ => (self.root.clone(), self.overlays.cast()?, x, y),
         };
         let v = play::bloom(cx.gfx, px(r, k), q * k, (x * k, y * k), light, time)?;
         host.Children()?.InsertAbove(&v, &above)?;
@@ -671,7 +752,7 @@ impl Page {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
-                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    self.root.Children()?.InsertAbove(&f.visual, &self.overlays)?;
                     self.hover = Some(f);
                 }
                 let f = self.hover.as_ref().unwrap();
@@ -778,6 +859,22 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+/// Returns `(show_shadow, show_rim)` for a surface based on user appearance settings.
+/// Expanded panels, menus, and popovers always keep shadow and rim; bar pills follow Settings.
+/// In Mac mode with top bar background enabled, top menu bar islands sit flat while the bottom Dock keeps pill settings.
+pub fn glass_chrome(st: &State, what: &What) -> (bool, bool) {
+    match what {
+        What::Island(i) => {
+            if st.cfg.bar.style == smooth_core::config::BarStyle::Mac && *i != smooth_core::config::Island::Apps && st.cfg.bar.mac.top_bar_backdrop {
+                (false, false)
+            } else {
+                (st.cfg.look.pill_shadow, st.cfg.look.pill_border)
+            }
+        }
+        _ => (true, true),
+    }
+}
+
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
@@ -786,6 +883,8 @@ impl Surface {
             glass.over()?;
         }
         glass.style(style, &cx.st.pal)?;
+        let (shadow, rim) = glass_chrome(cx.st, what);
+        glass.set_chrome(shadow, rim)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -804,6 +903,8 @@ impl Surface {
             change = views::Change::Page;
         }
         self.what = what.clone();
+        let (shadow, rim) = glass_chrome(cx.st, what);
+        self.glass.set_chrome(shadow, rim)?;
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
@@ -847,6 +948,8 @@ impl Surface {
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         self.glass.style(style, &cx.st.pal)?;
+        let (shadow, rim) = glass_chrome(cx.st, &self.what);
+        self.glass.set_chrome(shadow, rim)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
@@ -873,5 +976,28 @@ impl Surface {
         let a = self.glass.tick(now).ok().flatten();
         let b = self.page.tick(now);
         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::config::Island;
+
+    #[test]
+    fn bar_islands_follow_settings_while_panels_always_keep_chrome() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let mut st = State::new(Default::default(), look);
+        for island in Island::ALL {
+            assert_eq!(glass_chrome(&st, &What::Island(*island)), (true, true));
+        }
+        st.cfg.look.pill_shadow = false;
+        st.cfg.look.pill_border = false;
+        for island in Island::ALL {
+            assert_eq!(glass_chrome(&st, &What::Island(*island)), (false, false));
+        }
+        assert_eq!(glass_chrome(&st, &What::Home), (true, true));
+        assert_eq!(glass_chrome(&st, &What::Start), (true, true));
+        assert_eq!(glass_chrome(&st, &What::Switcher), (true, true));
     }
 }

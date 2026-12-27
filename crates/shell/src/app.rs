@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, BarStyle, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -83,6 +83,8 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Grace timer after a watched app closes before cleaning its user-level background helpers.
+    AutoClean,
 }
 
 struct TrayMenu {
@@ -219,6 +221,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Helper executables queued for user-level cleanup after their watched app closed.
+    pending_helpers: Vec<String>,
     quit: bool,
 }
 
@@ -239,12 +243,16 @@ impl App {
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
+        st.noto = crate::nototasks::NotoTasksStore::load_default(st.today());
+        st.noto.start_watcher(&link);
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        st.argus_exe = os::optimize::detect_argus_exe();
+        st.argus_replaces_taskmgr = os::optimize::is_argus_taskmgr_default();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
@@ -309,6 +317,7 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            pending_helpers: vec![],
             quit: false,
         };
         a.tidy();
@@ -552,6 +561,19 @@ impl App {
             Tick::Windows => {
                 self.windows();
                 self.look_around();
+            }
+            Tick::AutoClean => {
+                if self.st.cfg.optimize.auto_clean_on_close && !self.pending_helpers.is_empty() {
+                    let queued = std::mem::take(&mut self.pending_helpers);
+                    let open_exes: Vec<String> = self.st.wins.iter().map(|w| w.exe.clone()).collect();
+                    let still_orphan = smooth_core::optimize::orphan_helpers_to_stop(&self.st.cfg.optimize, &open_exes);
+                    let to_stop: Vec<String> = queued.into_iter().filter(|h| still_orphan.contains(h)).collect();
+                    if !to_stop.is_empty() {
+                        jobs::auto_clean_helpers(&self.link, self.st.cfg.optimize.clone(), to_stop);
+                    }
+                } else {
+                    self.pending_helpers.clear();
+                }
             }
             Tick::Passing => {
                 if let Some(p) = self.passing.take() {
@@ -1063,6 +1085,31 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::NotoTasksChanged(manifest_changed) => {
+                let link = self.link.clone();
+                self.st.noto.reload(manifest_changed, &link);
+                self.dirty |= topic::LISTS | topic::AGENDA;
+            }
+            Msg::Optimized(report, svcs) => {
+                self.st.optimizing = false;
+                self.st.services = svcs;
+                let auto = report.automatic;
+                let helpers = report.helpers_stopped;
+                self.st.last_optimize = Some(report);
+                self.later(Tick::Stats, 150);
+                if auto && helpers > 0 {
+                    self.say(tr("Auto-clean"), &format!("{} {}", helpers, tr("background helpers stopped")));
+                }
+                self.dirty |= topic::STATS | topic::VIEW;
+            }
+            Msg::Services(svcs, cancelled) => {
+                self.st.optimizing = false;
+                self.st.services = svcs;
+                if cancelled {
+                    self.say(tr("Optimize"), tr("Admin permission cancelled"));
+                }
+                self.dirty |= topic::STATS | topic::VIEW;
+            }
         }
     }
 
@@ -1293,8 +1340,23 @@ impl App {
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
         }
+        let closed = if st.cfg.optimize.auto_clean_on_close {
+            let prev_exes: Vec<String> = st.wins.iter().map(|w| w.exe.clone()).collect();
+            let cur_exes: Vec<String> = list.iter().map(|w| w.exe.clone()).collect();
+            smooth_core::optimize::helpers_for_newly_closed_apps(&st.cfg.optimize, &prev_exes, &cur_exes)
+        } else {
+            vec![]
+        };
         st.attention.retain(|h| owner.contains_key(h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if !closed.is_empty() {
+            for h in closed {
+                if !self.pending_helpers.contains(&h) {
+                    self.pending_helpers.push(h);
+                }
+            }
+            self.later(Tick::AutoClean, 8_000);
+        }
         self.activated();
         if let Some(p) = &self.passing {
             if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {
@@ -1408,7 +1470,13 @@ impl App {
     /// How far the pointer is from the edge the bar is at, if it is on that screen.
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.style == BarStyle::Mac {
+            (s.m.y + s.m.h - y).min(y - s.m.y)
+        } else if self.st.cfg.bar.edge == Edge::Bottom {
+            s.m.y + s.m.h - y
+        } else {
+            y - s.m.y
+        })
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
@@ -1472,16 +1540,28 @@ impl App {
             Some(p) => p.monitor,
             None => self.here(),
         });
+        let floating = crate::overlay::panels_float(&self.st);
+        let clock_island = if self.st.cfg.bar.style == BarStyle::Mac && self.st.cfg.bar.mac.split_clock { Island::Clock } else { Island::Status };
+        let panel_island = |kind| {
+            if self.st.cfg.home.clock_panel == kind {
+                clock_island
+            } else {
+                Island::Pill
+            }
+        };
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
-            What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
+            What::NotoTasks => panel_island(smooth_core::config::PanelKind::NotoTasks),
+            What::Notifications => panel_island(smooth_core::config::PanelKind::Notifications),
+            What::Calendar => panel_island(smooth_core::config::PanelKind::Calendar),
+            What::Start if floating => Island::Apps,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
         let from = from.or_else(|| {
             let s = self.screen(monitor)?;
-            if !self.st.cfg.bar.floating_panels || crate::overlay::panel_owner(&what).is_none() {
+            if !floating || crate::overlay::panel_owner(&what).is_none() {
                 return s.island(island).or_else(|| s.island(Island::Pill));
             }
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
@@ -1540,9 +1620,15 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
-            What::Home => {
+            What::Home | What::Calendar => {
                 self.st.day = self.st.today();
                 self.st.now = util::local_now();
+            }
+            What::NotoTasks => {
+                self.st.now = util::local_now();
+                self.st.noto.day = self.st.today();
+                let link = self.link.clone();
+                self.st.noto.reload(false, &link);
             }
             What::Quick(q) => {
                 self.st.mode = power::mode();
@@ -1566,9 +1652,13 @@ impl App {
                 self.st.screen_day = 0;
                 self.screen_time();
             }
-            What::Widget(Island::Memory | Island::Cpu | Island::Disk | Island::Network) => {
+            What::Widget(i @ (Island::Memory | Island::Cpu | Island::Disk | Island::Network)) => {
+                let want_svcs = matches!(i, Island::Memory | Island::Cpu) && self.st.cfg.optimize.show_in_stats;
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
+                if want_svcs {
+                    jobs::query_services(&self.link, self.st.cfg.optimize.clone());
+                }
             }
             What::Settings(_) => {
                 let c = &self.st.cfg;
@@ -1577,6 +1667,8 @@ impl App {
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                self.st.argus_exe = os::optimize::detect_argus_exe();
+                self.st.argus_replaces_taskmgr = os::optimize::is_argus_taskmgr_default();
             }
             _ => {}
         }
@@ -1589,6 +1681,7 @@ impl App {
         let Some(p) = self.shown.panel.take() else { return };
         self.commit_field();
         self.set_field(None);
+        self.st.noto.qa.active_sub = crate::nototasks::QaSub::None;
         self.forget_password();
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
@@ -1911,9 +2004,14 @@ impl App {
         unsafe {
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
         }
+        let saved = self.st.noto.record_focus_session(t.total.max(0) as u64);
         let len = smooth_core::date::exact(t.total);
-        self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
-        self.dirty |= topic::TIMER;
+        let sub = match saved {
+            Some(rec) => format!("{} · {}m", rec.label, rec.duration_minutes),
+            None => len,
+        };
+        self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &sub);
+        self.dirty |= topic::TIMER | topic::VIEW;
     }
 
     // Settings and files.
@@ -1937,15 +2035,21 @@ impl App {
             if was.look.glass != now.look.glass {
                 self.wallpaper();
             }
+            if was.look.pill_shadow != now.look.pill_shadow {
+                self.reserve();
+            }
             self.after(Tick::Restyle, 25);
         }
-        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
+        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.style != now.bar.style || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
             self.start_over();
             // Stay in the settings while trying things out.
             if let Some(p) = open {
                 self.open(p.what, Some(p.monitor), None);
             }
+        }
+        if was.bar.mac.top_bar_backdrop != now.bar.mac.top_bar_backdrop {
+            self.after(Tick::Restyle, 0);
         }
         let g = |c: &Config| {
             let g = &c.general;

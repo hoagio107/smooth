@@ -101,6 +101,8 @@ pub struct Glass {
     anchor: Cell<(f32, f32)>,
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
+    show_shadow: Cell<bool>,
+    show_rim: Cell<bool>,
     pressed: Cell<bool>,
     lifted: Cell<f32>,
     fade_until: Cell<Option<Instant>>,
@@ -177,6 +179,8 @@ impl Glass {
             anchor: Cell::new((0.0, 0.0)),
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
+            show_shadow: Cell::new(true),
+            show_rim: Cell::new(true),
             pressed: Cell::new(false),
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
@@ -199,6 +203,17 @@ impl Glass {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(e)?;
         x.SetReferenceParameter(h!("g"), &self.props)?;
         Ok(x)
+    }
+
+    /// Independently show or hide the drop shadow and rim border on this piece of glass.
+    pub fn set_chrome(&self, shadow: bool, rim: bool) -> Result<()> {
+        if self.show_shadow.replace(shadow) != shadow {
+            self.shadow.SetIsVisible(shadow)?;
+        }
+        if self.show_rim.replace(rim) != rim {
+            self.rim.SetIsVisible(rim)?;
+        }
+        Ok(())
     }
 
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
@@ -330,6 +345,8 @@ impl Glass {
         self.fade_until.set(None);
         self.root.SetIsVisible(true)?;
         fade(&self.root, None, 1.0, Duration::ZERO, Duration::ZERO)?;
+        put(&self.root, h!("Offset.X"), 0.0)?;
+        put(&self.root, h!("Offset.Y"), 0.0)?;
         scale(&self.root, None, 1.0, None, Duration::ZERO)
     }
     pub fn hide(&self) -> Result<()> {
@@ -371,6 +388,24 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
+    }
+    /// Crisp pop-in with gentle slide-in from the bar edge (used by floating popovers like NotoTasks, Home, Quick).
+    /// Uses keyframe animations ending at exact `Scale = 1.0` and `Offset.Y = 0.0` so DirectComposition never
+    /// leaves sub-pixel spring residue that would bilinear-blur text.
+    pub fn pop_in_spring(&self, from: (f32, f32), slide_y: f32, time: Duration, spring: Option<Spring>) -> Result<()> {
+        self.show()?;
+        if time.is_zero() {
+            return Ok(());
+        }
+        self.root.SetCenterPoint(Vector3 { X: from.0.round(), Y: from.1.round(), Z: 0.0 })?;
+        fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
+        let anim_time = if spring.is_some() { time.max(Duration::from_millis(220)) } else { time };
+        zoom(&self.root, Some(0.92), 1.0, anim_time)?;
+        let dy = slide_y.round();
+        if dy.abs() > 0.5 {
+            slide(&self.root, h!("Offset.Y"), Some(dy), 0.0, anim_time)?;
+        }
+        Ok(())
     }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
@@ -448,6 +483,22 @@ pub fn zoom(v: &impl Interface, from: Option<f32>, to: f32, time: Duration) -> R
     a.InsertKeyFrameWithEasingFunction(1.0, to, &ease(&c)?)?;
     a.SetDuration(span(time.max(Duration::from_millis(1))))?;
     SIDES.iter().try_for_each(|n| v.StartAnimation(n, &a))
+}
+
+/// Keyframe-animated scalar property that always lands on exact `to` with zero spring residue.
+pub fn slide(v: &impl Interface, prop: &HSTRING, from: Option<f32>, to: f32, time: Duration) -> Result<()> {
+    let o: CompositionObject = v.cast()?;
+    if time.is_zero() {
+        return put(&o, prop, to);
+    }
+    let c = o.Compositor()?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    if let Some(f) = from {
+        a.InsertKeyFrame(0.0, f)?;
+    }
+    a.InsertKeyFrameWithEasingFunction(1.0, to, &ease(&c)?)?;
+    a.SetDuration(span(time.max(Duration::from_millis(1))))?;
+    o.StartAnimation(prop, &a)
 }
 
 /// Set one number of something that may be moving, at once. An animation surely takes the place of

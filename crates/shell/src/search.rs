@@ -133,7 +133,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Screenshot", g::PICTURE, Act::Url("ms-screenclip:".into())),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Colour picker", g::PICKER, Act::ColorPicker),
-        ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
+        ("Task Manager", g::SPEED, Act::OpenTaskManager),
         ("Weather", g::SUN, Act::Open(What::Weather)),
     ];
     for (name, glyph, act) in commands {
@@ -142,6 +142,11 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         }
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
+        }
+    }
+    if st.cfg.optimize.use_argus && st.argus_exe.is_some() {
+        if let Some(s) = search::score(q, "Argus") {
+            v.push(hit("Argus", tr("Task Manager"), IconRef::Glyph(g::SPEED), tr("Command"), Act::OpenTaskManager, s - 20));
         }
     }
     for (name, url, glyph) in PAGES {

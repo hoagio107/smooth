@@ -49,7 +49,9 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    let floating = crate::overlay::panels_float(&self.st);
+                    let detached = matches!(w, What::Widget(smooth_core::config::Island::Apps) | What::NotoTasks | What::Notifications | What::Calendar);
+                    let from = (floating && panel_owner(&w).is_some() || detached).then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }
@@ -117,6 +119,19 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
+            Act::EndProcesses(mut pids) => {
+                pids.sort_unstable();
+                pids.dedup();
+                let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
+                if failed > 0 {
+                    self.say(tr("Windows did not allow it"), "");
+                }
+                self.later(Tick::Stats, 250);
+            }
+            Act::OpenTaskManager => {
+                let target = smooth_core::optimize::task_manager_target(self.st.cfg.optimize.use_argus, self.st.argus_exe.as_deref());
+                self.act(Act::Url(target), at);
+            }
             Act::Window(h) => {
                 self.close(false);
                 wins::activate(h);
@@ -149,9 +164,14 @@ impl App {
                 self.dirty |= topic::TIMER;
             }
             Act::TimerStop => {
-                self.st.timer = None;
+                if let Some(t) = self.st.timer.take() {
+                    let elapsed = (t.total.max(0) as u64).saturating_sub(t.left().as_secs());
+                    if let Some(rec) = self.st.noto.record_focus_session(elapsed) {
+                        self.say(tr("Focus saved"), &format!("{} · {}m", rec.label, rec.duration_minutes));
+                    }
+                }
                 self.cancel(Tick::Second);
-                self.dirty |= topic::TIMER;
+                self.dirty |= topic::TIMER | topic::VIEW;
             }
 
             Act::Tab(t) => {
@@ -189,6 +209,57 @@ impl App {
                 }
                 self.todos_changed();
             }
+            Act::NotoTab(t) => {
+                self.set_field(None);
+                self.st.noto.tab = t;
+                self.dirty |= topic::VIEW;
+            }
+            Act::NotoDay(d) => {
+                self.st.noto.day = d;
+                self.dirty |= topic::AGENDA | topic::LISTS;
+            }
+            Act::NotoMonth => {
+                self.st.noto.month ^= true;
+                self.dirty |= topic::AGENDA | topic::VIEW;
+            }
+            Act::NotoToggleCompleted => {
+                self.st.noto.show_completed ^= true;
+                self.dirty |= topic::LISTS;
+            }
+            Act::NotoTaskToggle(id) => {
+                self.st.noto.toggle_task(&id);
+                self.dirty |= topic::LISTS | topic::AGENDA;
+            }
+            Act::NotoTaskDelete(id) => {
+                self.st.noto.delete_task(&id);
+                self.dirty |= topic::LISTS | topic::AGENDA;
+            }
+            Act::NotoHabitToggle(id) => {
+                self.st.noto.toggle_habit(&id);
+                self.dirty |= topic::LISTS | topic::AGENDA;
+            }
+            Act::NotoHabitInc(id, delta) => {
+                self.st.noto.increment_habit(&id, delta);
+                self.dirty |= topic::LISTS | topic::AGENDA;
+            }
+            Act::NotoFocusSelect(id) => {
+                self.st.noto.select_focus_task(id);
+                self.dirty |= topic::VIEW;
+            }
+            Act::NotoFocusStartTask(id) => {
+                self.st.noto.select_focus_task(Some(id));
+                self.st.noto.tab = crate::nototasks::NotoTab::Pomodoro;
+                self.st.noto.qa.open = false;
+                self.st.noto.qa.active_sub = crate::nototasks::QaSub::None;
+                self.set_field(None);
+                self.timer(self.st.cfg.home.focus_minutes * 60, true);
+                self.dirty |= topic::VIEW | topic::TIMER;
+            }
+            Act::NotoFocusPickerToggle => {
+                self.st.noto.focus_picker_open ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::NotoQa(qa_act) => self.noto_qa_act(qa_act),
             Act::Agent(id) => {
                 if self.st.toast.as_ref().is_some_and(|t| t.to == To::Thread(id.clone())) {
                     self.st.toast = None;
@@ -313,6 +384,28 @@ impl App {
                 self.st.plans = power::plans();
                 self.st.mode = power::mode();
                 self.dirty |= topic::POWER;
+            }
+            Act::Optimize => {
+                if !self.st.optimizing {
+                    self.st.optimizing = true;
+                    self.dirty |= topic::VIEW;
+                    let open_exes: Vec<String> = self.st.wins.iter().map(|w| w.exe.clone()).collect();
+                    jobs::run_optimize(&self.link, self.st.cfg.optimize.clone(), open_exes);
+                }
+            }
+            Act::RestoreServices(names) => {
+                if !self.st.optimizing && !names.is_empty() {
+                    self.st.optimizing = true;
+                    self.dirty |= topic::VIEW;
+                    jobs::set_services_running(&self.link, self.st.cfg.optimize.clone(), names, true);
+                }
+            }
+            Act::ToggleService(name, start) => {
+                if !self.st.optimizing {
+                    self.st.optimizing = true;
+                    self.dirty |= topic::VIEW;
+                    jobs::set_services_running(&self.link, self.st.cfg.optimize.clone(), vec![name], start);
+                }
             }
 
             Act::Tray(i) => {
@@ -449,11 +542,15 @@ impl App {
         self.expect();
         self.close(false);
         self.starts(&id);
-        util::thread("launch", move || {
-            apps::launch(&id, admin);
+        let shortcut = self.st.shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(&id) || s.file.eq_ignore_ascii_case(&id));
+        let shortcut_file = shortcut.map(|s| s.file.clone()).unwrap_or_default();
+        let target_exe = self.st.app(&id).map(|a| a.target.clone()).filter(|t| !t.is_empty()).or_else(|| shortcut.map(|s| s.program.clone())).unwrap_or_default();
+        util::thread_sta("launch", move || {
+            apps::launch_with_fallback(&id, &shortcut_file, &target_exe, admin);
         });
     }
     fn timer(&mut self, secs: i64, focus: bool) {
+        self.st.noto.focus_started_ms = Some(chrono::Local::now().timestamp_millis());
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;
@@ -510,6 +607,18 @@ impl App {
         };
         match f {
             Field::Search | Field::Filter | Field::Clips => {}
+            Field::NotoTask | Field::NotoDesc => {
+                self.noto_qa_act(crate::nototasks::QaAct::Submit);
+            }
+            Field::NotoSubtask => {
+                self.noto_qa_act(crate::nototasks::QaAct::AddSubtask);
+            }
+            Field::NotoTagSearch => {
+                self.noto_qa_act(crate::nototasks::QaAct::CreateTag);
+            }
+            Field::NotoProjSearch => {
+                self.noto_qa_act(crate::nototasks::QaAct::CreateProject);
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };
@@ -584,6 +693,41 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::OptimizeHelper => {
+                if text.is_empty() {
+                    return;
+                }
+                match smooth_core::optimize::format_custom_helper_rule(&text) {
+                    Ok(rule) => {
+                        clear(self);
+                        self.set_field(None);
+                        self.set(move |c| {
+                            if !c.optimize.custom_helpers.iter().any(|x| x.eq_ignore_ascii_case(&rule)) {
+                                c.optimize.custom_helpers.push(rule.clone());
+                            }
+                        });
+                    }
+                    Err(msg) => self.say(tr("Optimize"), tr(msg)),
+                }
+            }
+            Field::OptimizeService => {
+                if text.is_empty() {
+                    return;
+                }
+                match smooth_core::optimize::validate_custom_service(&text) {
+                    Ok(svc) => {
+                        clear(self);
+                        self.set_field(None);
+                        self.set(move |c| {
+                            if !c.optimize.custom_services.iter().any(|x| x.eq_ignore_ascii_case(&svc)) {
+                                c.optimize.custom_services.push(svc.clone());
+                            }
+                        });
+                        jobs::query_services(&self.link, self.st.cfg.optimize.clone());
+                    }
+                    Err(msg) => self.say(tr("Optimize"), tr(msg)),
+                }
+            }
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -623,5 +767,267 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+
+    fn clear_qa_fields(&mut self) {
+        for f in [Field::NotoTask, Field::NotoDesc, Field::NotoSubtask, Field::NotoTagSearch, Field::NotoProjSearch] {
+            self.st.drafts.insert(f, TextBox::default());
+        }
+        self.dirty |= topic::EDIT;
+    }
+
+    fn noto_qa_act(&mut self, act: crate::nototasks::QaAct) {
+        use crate::nototasks::{QaAct, QaSub, QaSubtaskDraft};
+        let today = self.st.today();
+        match act {
+            QaAct::ToggleOpen => {
+                if self.st.noto.qa.open {
+                    self.st.noto.qa.open = false;
+                    self.st.noto.qa.active_sub = QaSub::None;
+                    self.set_field(None);
+                } else {
+                    let day = self.st.noto.day;
+                    self.st.noto.qa.open = true;
+                    self.st.noto.qa.active_sub = QaSub::None;
+                    if self.st.noto.qa.date.is_none() {
+                        self.st.noto.qa.date = Some(day);
+                    }
+                    self.st.noto.qa.cal_anchor = smooth_core::date::Date::new(day.y, day.m, 1);
+                    self.set_field(Some(Field::NotoTask));
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::Close => {
+                self.st.noto.qa.open = false;
+                self.st.noto.qa.active_sub = QaSub::None;
+                self.set_field(None);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleSub(sub) => {
+                if self.st.noto.qa.active_sub == sub {
+                    self.st.noto.qa.active_sub = QaSub::None;
+                    self.set_field(Some(Field::NotoTask));
+                } else {
+                    self.st.noto.qa.active_sub = sub;
+                    match sub {
+                        QaSub::Schedule => {
+                            let d = self.st.noto.qa.date.unwrap_or(self.st.noto.day);
+                            self.st.noto.qa.cal_anchor = smooth_core::date::Date::new(d.y, d.m, 1);
+                            self.set_field(None);
+                        }
+                        QaSub::Time => {
+                            self.st.noto.qa.time_selecting_minutes = false;
+                            self.set_field(None);
+                        }
+                        QaSub::Tags => self.set_field(Some(Field::NotoTagSearch)),
+                        QaSub::Project => self.set_field(Some(Field::NotoProjSearch)),
+                        _ => self.set_field(None),
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::CloseSub => {
+                self.st.noto.qa.active_sub = QaSub::None;
+                self.st.drafts.insert(Field::NotoTagSearch, TextBox::default());
+                self.st.drafts.insert(Field::NotoProjSearch, TextBox::default());
+                self.set_field(Some(Field::NotoTask));
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            QaAct::ApplyTokenHint { is_project, id, value } => {
+                let cur = self.st.draft(Field::NotoTask).to_string();
+                let next = if is_project {
+                    let prefix = cur.rsplit_once('@').map_or("", |(p, _)| p).trim_end();
+                    if !id.is_empty() {
+                        self.st.noto.qa.project_id = Some(id);
+                    }
+                    prefix.to_string()
+                } else {
+                    let prefix = cur.rsplit_once('#').map_or("", |(p, _)| p);
+                    if !self.st.noto.qa.tags.iter().any(|t| t.eq_ignore_ascii_case(&value)) {
+                        self.st.noto.qa.tags.push(value.clone());
+                    }
+                    format!("{prefix}#{value} ")
+                };
+                self.st.drafts.insert(Field::NotoTask, TextBox::new(&next));
+                self.set_field(Some(Field::NotoTask));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            QaAct::DateShortcut(idx) => {
+                let d = match idx {
+                    0 => today,
+                    1 => today.add(1),
+                    2 => today.add(7),
+                    _ => today.add_months(1),
+                };
+                self.st.noto.qa.select_date(d);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::CalShiftMonth(delta) => {
+                self.st.noto.qa.cal_anchor = self.st.noto.qa.cal_anchor.add_months(delta);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::CalToggleLunar => {
+                self.st.noto.qa.cal_show_lunar ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::SelectDate(d) => {
+                self.st.noto.qa.select_date(d);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleMultiDay => {
+                self.st.noto.qa.multi_day ^= true;
+                if !self.st.noto.qa.multi_day {
+                    self.st.noto.qa.end_date = None;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ClearDate => {
+                self.st.noto.qa.date = None;
+                self.st.noto.qa.end_date = None;
+                self.st.noto.qa.time_hhmm = None;
+                self.st.noto.qa.multi_day = false;
+                if matches!(self.st.noto.qa.active_sub, QaSub::Schedule | QaSub::Time) {
+                    self.st.noto.qa.active_sub = QaSub::None;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::TimeSelectMinutes(v) => {
+                self.st.noto.qa.time_selecting_minutes = v;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::TimeSetPm(pm) => {
+                self.st.noto.qa.set_time_pm(pm);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::TimePickGrid(val) => {
+                self.st.noto.qa.set_time_grid_val(val);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ClearTime => {
+                self.st.noto.qa.time_hhmm = None;
+                self.st.noto.qa.active_sub = QaSub::None;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::SetDuration(mins) => {
+                self.st.noto.qa.duration_mins = mins;
+                if mins.is_none() {
+                    self.st.noto.qa.active_sub = QaSub::None;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::SetPriority(p) => {
+                self.st.noto.qa.priority = p;
+                self.st.noto.qa.active_sub = QaSub::None;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleReminderOffset(off) => {
+                self.st.noto.qa.toggle_reminder_offset(off);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::SetReminderAlarm(v) => {
+                self.st.noto.qa.reminder_is_alarm = v;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleReminderConstant => {
+                self.st.noto.qa.reminder_constant ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ClearReminders => {
+                self.st.noto.qa.reminder_offsets.clear();
+                self.st.noto.qa.reminder_is_alarm = false;
+                self.st.noto.qa.reminder_constant = false;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleTag(name) => {
+                self.st.noto.toggle_qa_tag(&name);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::CreateTag => {
+                let q = self.st.draft(Field::NotoTagSearch).to_string();
+                if self.st.noto.create_tag_from_qa(&q) {
+                    self.st.drafts.insert(Field::NotoTagSearch, TextBox::default());
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                }
+            }
+            QaAct::SelectRepeatPreset(idx) => {
+                self.st.noto.qa.apply_repeat_preset(idx);
+                if idx == 0 {
+                    self.st.noto.qa.active_sub = QaSub::None;
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::AdjustRepeatInterval(delta) => {
+                let next = (self.st.noto.qa.repeat_interval as i32 + delta).clamp(1, 99) as u32;
+                self.st.noto.qa.repeat_interval = next;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::SetRepeatLunar(v) => {
+                self.st.noto.qa.repeat_lunar = v;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleSubtasksArea => {
+                self.st.noto.qa.show_subtasks ^= true;
+                if self.st.noto.qa.show_subtasks {
+                    self.set_field(Some(Field::NotoSubtask));
+                }
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::AddSubtask => {
+                let t = self.st.draft(Field::NotoSubtask).trim().to_string();
+                if !t.is_empty() {
+                    self.st.noto.qa.subtasks.push(QaSubtaskDraft { id: uuid::Uuid::new_v4().to_string(), title: t, completed: false });
+                    self.st.drafts.insert(Field::NotoSubtask, TextBox::default());
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                }
+            }
+            QaAct::ToggleSubtask(id) => {
+                if let Some(s) = self.st.noto.qa.subtasks.iter_mut().find(|s| s.id == id) {
+                    s.completed ^= true;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            QaAct::RemoveSubtask(id) => {
+                self.st.noto.qa.subtasks.retain(|s| s.id != id);
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::ToggleNlp => {
+                self.st.noto.qa.nlp_enabled ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::SelectProject(pid) => {
+                self.st.noto.qa.project_id = pid;
+                self.st.noto.qa.active_sub = QaSub::None;
+                self.set_field(Some(Field::NotoTask));
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::PickNewProjectColor(hex) => {
+                self.st.noto.qa.new_project_color = hex;
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::CreateProject => {
+                let q = self.st.draft(Field::NotoProjSearch).to_string();
+                if self.st.noto.create_project_from_qa(&q) {
+                    self.st.drafts.insert(Field::NotoProjSearch, TextBox::default());
+                    self.set_field(Some(Field::NotoTask));
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                }
+            }
+            QaAct::ClearAll => {
+                let day = self.st.noto.day;
+                self.st.noto.qa.clear_all(day);
+                self.clear_qa_fields();
+                self.set_field(Some(Field::NotoTask));
+                self.dirty |= topic::VIEW;
+            }
+            QaAct::Submit => {
+                let title = self.st.draft(Field::NotoTask).to_string();
+                let desc = self.st.draft(Field::NotoDesc).to_string();
+                if self.st.noto.submit_qa(&title, &desc) {
+                    self.clear_qa_fields();
+                    self.set_field(None);
+                    self.dirty |= topic::LISTS | topic::AGENDA | topic::VIEW;
+                }
+            }
+        }
     }
 }

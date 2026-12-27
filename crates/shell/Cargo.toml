@@ -16,7 +16,11 @@ smooth-core.workspace = true
 smooth-motion.workspace = true
 smooth-compose.workspace = true
 smooth-platform.workspace = true
+chrono = "0.4"
+notoplus-domain = { path = "E:/NotoTasks/crates/notoplus-domain" }
+notoplus-storage = { path = "E:/NotoTasks/crates/notoplus-storage" }
 serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }
 windows.workspace = true
 windows-core.workspace = true
 windows-numerics.workspace = true

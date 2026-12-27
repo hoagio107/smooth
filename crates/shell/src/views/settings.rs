@@ -170,6 +170,7 @@ macro_rules! picks {
 pub fn island_name(i: Island) -> &'static str {
     match i {
         Island::Status => tr("Clock and status"),
+        Island::Clock => tr("Date and clock"),
         Island::Tray => tr("Tray icons"),
         Island::Pill => tr("Pill"),
         Island::Apps => tr("Apps"),
@@ -194,6 +195,7 @@ fn rows(l: &mut List, p: Page) {
             l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
             l.pick(tr("Size"), "", picks!(cfg.general.size, general.size; tr("Small") => Size::Small, tr("Normal") => Size::Normal, tr("Large") => Size::Large, tr("Larger") => Size::Larger));
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, "24 h" => Clock::H24, "12 h" => Clock::H12));
+            l.toggle(tr("Lunar clock"), tr("Show large time beside date and Vietnamese lunar date"), cfg.general.lunar_clock, |c| c.general.lunar_clock ^= true);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section("Windows");
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
@@ -213,6 +215,8 @@ fn rows(l: &mut List, p: Page) {
                 l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
             }
             accent(l);
+            l.toggle(tr("Pill shadows"), tr("Show drop shadows behind bar islands"), cfg.look.pill_shadow, |c| c.look.pill_shadow ^= true);
+            l.toggle(tr("Pill borders"), tr("Show rim outlines around bar islands"), cfg.look.pill_border, |c| c.look.pill_border ^= true);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
@@ -225,7 +229,14 @@ fn rows(l: &mut List, p: Page) {
         }
         Page::Bar => {
             l.section(tr("Position"));
-            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            l.pick(
+                tr("Layout"),
+                tr("Smooth keeps one floating bar; Mac adds a top menu bar and a bottom dock"),
+                picks!(cfg.bar.style, bar.style; "Smooth" => BarStyle::Smooth, "Mac" => BarStyle::Mac),
+            );
+            if cfg.bar.style == BarStyle::Smooth {
+                l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            }
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             if cfg.bar.all_screens {
                 l.pick(
@@ -234,7 +245,10 @@ fn rows(l: &mut List, p: Page) {
                     picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
                 );
             }
-            l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
+            if cfg.bar.style == BarStyle::Smooth {
+                l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
+                l.toggle(tr("Bar background"), tr("Keep a solid strip behind the bar over full-screen windows"), cfg.bar.backdrop, |c| c.bar.backdrop ^= true);
+            }
             l.pick(
                 tr("Hide by itself"),
                 tr("Touch the edge of the screen to bring it back"),
@@ -245,15 +259,127 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
+            if cfg.bar.style == BarStyle::Mac {
+                l.section(tr("Mac top bar"));
+                l.toggle(tr("Top bar background"), tr("Show a full-width dark strip behind the Mac top bar"), cfg.bar.mac.top_bar_backdrop, |c| c.bar.mac.top_bar_backdrop ^= true);
+                l.toggle(tr("Separate date and clock"), tr("Place the date and clock independently from status icons"), cfg.bar.mac.split_clock, |c| c.bar.mac.split_clock ^= true);
+                if cfg.bar.mac.split_clock {
+                    l.pick(
+                        tr("Date and clock"),
+                        "",
+                        &[
+                            (tr("Left"), cfg.bar.mac.clock_zone == MacZone::Left, Rc::new(|c: &mut Config| c.bar.mac.clock_zone = MacZone::Left) as Change),
+                            (tr("Center"), cfg.bar.mac.clock_zone == MacZone::Center, Rc::new(|c: &mut Config| c.bar.mac.clock_zone = MacZone::Center) as Change),
+                            (tr("Right"), cfg.bar.mac.clock_zone == MacZone::Right, Rc::new(|c: &mut Config| c.bar.mac.clock_zone = MacZone::Right) as Change),
+                        ],
+                    );
+                }
+                l.pick(
+                    tr("Pill"),
+                    "",
+                    &[
+                        (tr("Left"), cfg.bar.mac.pill_zone == MacZone::Left, Rc::new(|c: &mut Config| c.bar.mac.pill_zone = MacZone::Left) as Change),
+                        (tr("Center"), cfg.bar.mac.pill_zone == MacZone::Center, Rc::new(|c: &mut Config| c.bar.mac.pill_zone = MacZone::Center) as Change),
+                        (tr("Right"), cfg.bar.mac.pill_zone == MacZone::Right, Rc::new(|c: &mut Config| c.bar.mac.pill_zone = MacZone::Right) as Change),
+                    ],
+                );
+                l.pick(
+                    tr("Stats"),
+                    "",
+                    &[
+                        (tr("Left"), cfg.bar.mac.stats_zone == MacZone::Left, Rc::new(|c: &mut Config| c.bar.mac.stats_zone = MacZone::Left) as Change),
+                        (tr("Center"), cfg.bar.mac.stats_zone == MacZone::Center, Rc::new(|c: &mut Config| c.bar.mac.stats_zone = MacZone::Center) as Change),
+                        (tr("Right"), cfg.bar.mac.stats_zone == MacZone::Right, Rc::new(|c: &mut Config| c.bar.mac.stats_zone = MacZone::Right) as Change),
+                    ],
+                );
+                l.pick(
+                    tr("Status and tray"),
+                    "",
+                    &[
+                        (tr("Left"), cfg.bar.mac.status_zone == MacZone::Left, Rc::new(|c: &mut Config| c.bar.mac.status_zone = MacZone::Left) as Change),
+                        (tr("Center"), cfg.bar.mac.status_zone == MacZone::Center, Rc::new(|c: &mut Config| c.bar.mac.status_zone = MacZone::Center) as Change),
+                        (tr("Right"), cfg.bar.mac.status_zone == MacZone::Right, Rc::new(|c: &mut Config| c.bar.mac.status_zone = MacZone::Right) as Change),
+                    ],
+                );
+            }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
-            for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
+            for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray && *i != Island::Clock) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+            if cfg.bar.order.iter().any(|i| matches!(i, Island::Memory | Island::Cpu | Island::Disk)) {
+                l.toggle(tr("Compact stats"), tr("Show Disk, Memory and Processor as icons with circular gauges"), cfg.bar.compact_stats, |c| c.bar.compact_stats ^= true);
+            }
+            if cfg.bar.style == BarStyle::Smooth && cfg.bar.order.iter().any(|i| crate::layout::is_stat_island(*i)) {
+                l.pick(
+                    tr("Stats position"),
+                    tr("Keep Disk, Memory, Processor and Network inline or dock to an edge"),
+                    picks!(cfg.bar.stats_position, bar.stats_position; tr("Inline") => StatsPosition::Inline, tr("Left") => StatsPosition::Left, tr("Right") => StatsPosition::Right),
+                );
+            }
+            if cfg.bar.style == BarStyle::Smooth {
+                l.pick(
+                    tr("Status and clock position"),
+                    tr("Keep clock, Wi-Fi, volume and tray inline or dock to an edge"),
+                    picks!(cfg.bar.status_position, bar.status_position; tr("Inline") => StatsPosition::Inline, tr("Left") => StatsPosition::Left, tr("Right") => StatsPosition::Right),
+                );
+            }
+            l.section(tr("Optimize"));
+            let argus_sub = if st.argus_exe.is_some() {
+                if st.argus_replaces_taskmgr {
+                    tr("Argus found · replaces Windows Task Manager")
+                } else {
+                    tr("Argus installed on this PC")
+                }
+            } else {
+                tr("Argus is not installed (falls back to Task Manager)")
+            };
+            l.toggle(tr("Use Argus as Task Manager"), argus_sub, cfg.optimize.use_argus, |c| c.optimize.use_argus ^= true);
+            l.toggle(tr("Show End task in Memory and Processor"), tr("Add a one-click End task button beside non-system processes"), cfg.optimize.stats_end_task, |c| {
+                c.optimize.stats_end_task ^= true
+            });
+            if st.argus_exe.is_some() {
+                l.button("Argus", argus_sub, tr("Open Argus"), Act::OpenTaskManager);
+            }
+            l.toggle(tr("Show Optimize in Memory and Processor"), tr("Adds a one-click Optimize button and service restore controls to stats popovers"), cfg.optimize.show_in_stats, |c| {
+                c.optimize.show_in_stats ^= true
+            });
+            if cfg.optimize.show_in_stats {
+                l.toggle(tr("Trim idle RAM"), tr("Release unused working-set memory from background apps"), cfg.optimize.trim_ram, |c| c.optimize.trim_ram ^= true);
+                l.toggle(tr("Efficiency mode for background apps"), tr("Throttle unfocused background processes with Windows 11 EcoQoS"), cfg.optimize.efficiency_mode, |c| {
+                    c.optimize.efficiency_mode ^= true
+                });
+                l.toggle(tr("Clean closed-app helpers"), tr("Stop orphan updaters and helpers for Chrome, Edge, Brave, Riot, Adobe and Office"), cfg.optimize.clean_helpers, |c| {
+                    c.optimize.clean_helpers ^= true
+                });
+                l.toggle(tr("Auto-clean when apps close"), tr("Automatically stop user-level helpers 8 seconds after their main app closes"), cfg.optimize.auto_clean_on_close, |c| {
+                    c.optimize.auto_clean_on_close ^= true
+                });
+                l.toggle(tr("Stop Print Spooler on Optimize"), tr("Asks for admin once if running; restore with one click before printing"), cfg.optimize.stop_spooler, |c| {
+                    c.optimize.stop_spooler ^= true
+                });
+                l.toggle(tr("Stop updater services on Optimize"), tr("Stop Google Update, Edge Update and Adobe Update services when their app is closed"), cfg.optimize.stop_updaters, |c| {
+                    c.optimize.stop_updaters ^= true
+                });
+                l.toggle(tr("Stop Windows Search on Optimize"), tr("Pause background search indexing until restarted"), cfg.optimize.stop_search, |c| c.optimize.stop_search ^= true);
+                l.toggle(tr("Show individual service controls"), tr("Show per-service start/stop pills in Memory and Processor popovers"), cfg.optimize.show_service_controls, |c| {
+                    c.optimize.show_service_controls ^= true
+                });
+                for rule in &cfg.optimize.custom_helpers {
+                    let gone = rule.clone();
+                    l.button(rule, tr("Custom helper rule"), tr("Remove"), Act::Set(Rc::new(move |c| c.optimize.custom_helpers.retain(|x| x != &gone))));
+                }
+                l.field(tr("Add helper rule"), tr("Type app.exe -> helper.exe or helper.exe, then press Enter"), Field::OptimizeHelper, "chrome.exe -> updater.exe");
+                for svc in &cfg.optimize.custom_services {
+                    let gone = svc.clone();
+                    l.button(svc, tr("Custom Windows service"), tr("Remove"), Act::Set(Rc::new(move |c| c.optimize.custom_services.retain(|x| x != &gone))));
+                }
+                l.field(tr("Add Windows service"), tr("Service name (e.g. Fax, DiagTrack, SysMain), then press Enter"), Field::OptimizeService, "DiagTrack");
             }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
@@ -273,7 +399,23 @@ fn rows(l: &mut List, p: Page) {
             }
         }
         Page::Home => {
-            l.section(tr("What the pill opens"));
+            l.section(tr("Panels"));
+            l.pick(
+                tr("Pill opens"),
+                "",
+                picks!(cfg.home.pill_panel, home.pill_panel; tr("Home") => PanelKind::Home, "NotoTasks" => PanelKind::NotoTasks, tr("Notifications") => PanelKind::Notifications, tr("Calendar") => PanelKind::Calendar),
+            );
+            l.pick(
+                tr("Date and clock opens"),
+                "",
+                picks!(cfg.home.clock_panel, home.clock_panel; tr("Home") => PanelKind::Home, "NotoTasks" => PanelKind::NotoTasks, tr("Notifications") => PanelKind::Notifications, tr("Calendar") => PanelKind::Calendar),
+            );
+            l.pick(
+                tr("Pill popover height"),
+                tr("Keep automatic height or expand to 50%, 80%, or 100% of screen height"),
+                picks!(cfg.home.pill_height, home.pill_height; tr("Auto") => PanelHeight::Auto, "50%" => PanelHeight::Half, "80%" => PanelHeight::Tall, "100%" => PanelHeight::Full),
+            );
+            l.section(tr("Inside Home panel"));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);

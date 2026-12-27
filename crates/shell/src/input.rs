@@ -44,7 +44,7 @@ pub enum Grab {
 }
 
 /// Pointer travel that turns a click into a drag.
-const APP_DRAG: f32 = 5.0;
+const APP_DRAG: f32 = 10.0;
 const ISLAND_DRAG: f32 = 9.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
@@ -348,7 +348,27 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        let Some((slot, place)) = hit else { return };
+        if self.panel() == Some(&What::NotoTasks) && self.st.noto.qa.active_sub != crate::nototasks::QaSub::None {
+            let dismiss_sub = match hit {
+                Some((Slot::Pop, Some(Place::Body(_)))) | Some((Slot::Pop, None)) => true,
+                Some((Slot::Pop, Some(p))) => self.screens[n].spot(Slot::Pop, p).is_some_and(|(s, _)| matches!(s.act, Act::NotoQa(crate::nototasks::QaAct::CloseSub))),
+                _ => false,
+            };
+            if dismiss_sub {
+                self.act(Act::NotoQa(crate::nototasks::QaAct::CloseSub), self.keyboard());
+                return;
+            }
+        }
+        let Some((slot, place)) = hit else {
+            if crate::layout::bar_backdrop_enabled(&self.st) && self.screens[n].side == Side::Here {
+                if button == Button::Right {
+                    self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
+                } else if self.shown.panel.is_some() {
+                    self.close(false);
+                }
+            }
+            return;
+        };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
@@ -422,15 +442,16 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, button: b, drag, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
-                let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
-                // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
-                    return;
-                }
+                let target = if let (Slot::Bar(Island::Apps), Some(app_id), Some((Slot::Bar(Island::Apps), Some(hit_place)))) = (slot, drag.as_deref(), hit) {
+                    self.screens[n].spot(Slot::Bar(Island::Apps), hit_place).filter(|(s, _)| s.drag.as_deref() == Some(app_id)).map(|(s, r)| (s.clone(), r))
+                } else {
+                    self.screens[n].spot(slot, place).filter(|(s, _)| hit == Some((slot, Some(place))) && s.label == label).map(|(s, r)| (s.clone(), r))
+                };
+                let Some((spot, from)) = target else { return };
                 let at = At { monitor, slot, from, x, y };
                 match button {
                     Button::Left => self.act(spot.act, at),
@@ -736,6 +757,17 @@ impl App {
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if self.panel() == Some(&What::NotoTasks) && self.st.noto.qa.open => {
+                if self.st.noto.qa.active_sub != crate::nototasks::QaSub::None {
+                    self.st.noto.qa.active_sub = crate::nototasks::QaSub::None;
+                    self.set_field(Some(Field::NotoTask));
+                } else {
+                    self.st.noto.qa.open = false;
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW;
+                return;
+            }
             VK_ESCAPE => {
                 match self.st.field {
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {
