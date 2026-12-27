@@ -227,62 +227,8 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
     }
 }
 
-fn visible_managed_services(st: &State) -> Vec<&smooth_core::optimize::ServiceState> {
-    st.services.iter().filter(|s| s.installed && smooth_core::optimize::is_service_enabled(&st.cfg.optimize, s)).take(6).collect()
-}
-
-fn stopped_managed_services(st: &State) -> Vec<String> {
-    visible_managed_services(st).into_iter().filter(|s| !s.running).map(|s| s.name.clone()).collect()
-}
-
 fn optimize_footer_height(st: &State) -> f32 {
-    if !st.cfg.optimize.show_in_stats {
-        return 0.0;
-    }
-    if st.cfg.optimize.show_service_controls {
-        let count = visible_managed_services(st).len();
-        if count > 0 {
-            let rows = count.div_ceil(2) as f32;
-            return 72.0 + 6.0 + rows * 30.0 + (rows - 1.0).max(0.0) * 6.0;
-        }
-    }
-    let has_restore = !stopped_managed_services(st).is_empty();
-    if has_restore {
-        110.0
-    } else {
-        72.0
-    }
-}
-
-fn optimize_summary(st: &State) -> String {
-    if st.optimizing {
-        return tr("Optimizing system...").into();
-    }
-    if let Some(rep) = &st.last_optimize {
-        if rep.uac_cancelled {
-            return tr("Admin permission cancelled").into();
-        }
-        let mut parts = Vec::new();
-        if rep.ram_freed_bytes >= 1024 * 1024 {
-            parts.push(format!("{} {}", tr("Freed"), bytes(rep.ram_freed_bytes)));
-        }
-        if rep.helpers_stopped > 0 {
-            parts.push(format!("{} {}", rep.helpers_stopped, tr("helpers")));
-        }
-        if rep.eco_throttled > 0 {
-            parts.push(format!("{} Eco", rep.eco_throttled));
-        }
-        if !rep.services_stopped.is_empty() {
-            parts.push(format!("{} {}", rep.services_stopped.len(), tr("services")));
-        }
-        return if parts.is_empty() { tr("System is already clean").into() } else { parts.join(" · ") };
-    }
-    let running: Vec<&str> = visible_managed_services(st).into_iter().filter(|s| s.running).map(|s| s.display.as_str()).take(2).collect();
-    if running.is_empty() {
-        tr("Trim RAM, Eco mode & stop idle services").into()
-    } else {
-        format!("{}: {}", tr("Running"), running.join(", "))
-    }
+    if st.cfg.optimize.show_in_stats { 52.0 } else { 0.0 }
 }
 
 fn draw_optimize_footer(ui: &mut Ui, a: &mut Rect) {
@@ -295,42 +241,6 @@ fn draw_optimize_footer(ui: &mut Ui, a: &mut Rect) {
 
     let btn_label = if st.optimizing { tr("Optimizing...") } else { tr("Optimize") };
     ui.button(foot.cut_top(34.0), Some(g::BOLT), btn_label, Kind::Primary, Act::Optimize);
-    foot.cut_top(5.0);
-    ui.center(&optimize_summary(st), foot.cut_top(18.0), 11.5, 400, c.dim);
-
-    if st.cfg.optimize.show_service_controls {
-        let svcs: Vec<(String, String, bool)> = visible_managed_services(st).into_iter().map(|s| (s.name.clone(), s.display.clone(), s.running)).collect();
-        if !svcs.is_empty() {
-            foot.cut_top(6.0);
-            for pair in svcs.chunks(2) {
-                let row = foot.cut_top(30.0);
-                let cols = if pair.len() == 2 { row.columns(2, 6.0) } else { vec![row] };
-                for ((name, display, running), cell) in pair.iter().zip(cols) {
-                    let bg = if *running { c.good.alpha(0.15) } else { c.track };
-                    let dot = if *running { c.good } else { c.faint };
-                    ui.p.fill(cell, 9.0, bg);
-                    let mut inner = cell.inset(9.0, 0.0);
-                    let d = inner.cut_left(10.0);
-                    ui.p.circle(d.cx(), d.cy(), 3.5, dot);
-                    inner.cut_left(5.0);
-                    ui.text(display, inner, 12.0, 500, if *running { c.text } else { c.dim });
-                    let tip = format!("{} {display}", if *running { tr("Stop") } else { tr("Start") });
-                    let spot = ui.spot(cell, &tip, 9.0, Act::ToggleService(name.clone(), !*running));
-                    spot.role = Role::Toggle(*running);
-                    spot.tip = Some(tip);
-                }
-                foot.cut_top(6.0);
-            }
-            return;
-        }
-    }
-
-    let stopped = stopped_managed_services(st);
-    if !stopped.is_empty() {
-        foot.cut_top(6.0);
-        let label = if stopped.len() == 1 && stopped[0] == "Spooler" { tr("Start Print Spooler").to_string() } else { format!("{} ({})", tr("Restore services"), stopped.len()) };
-        ui.button(foot.cut_top(32.0), Some(g::RESTART), &label, Kind::Normal, Act::RestoreServices(stopped));
-    }
 }
 
 fn weather(ui: &mut Ui, mut a: Rect) {

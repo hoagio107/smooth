@@ -367,9 +367,22 @@ fn rows(l: &mut List, p: Page) {
                     c.optimize.stop_updaters ^= true
                 });
                 l.toggle(tr("Stop Windows Search on Optimize"), tr("Pause background search indexing until restarted"), cfg.optimize.stop_search, |c| c.optimize.stop_search ^= true);
-                l.toggle(tr("Show individual service controls"), tr("Show per-service start/stop pills in Memory and Processor popovers"), cfg.optimize.show_service_controls, |c| {
-                    c.optimize.show_service_controls ^= true
-                });
+                let managed_svcs: Vec<(String, String, bool)> = st
+                    .services
+                    .iter()
+                    .filter(|s| s.installed && smooth_core::optimize::is_service_enabled(&cfg.optimize, s))
+                    .map(|s| (s.name.clone(), s.display.clone(), s.running))
+                    .collect();
+                let stopped_svcs: Vec<String> = managed_svcs.iter().filter(|(_, _, r)| !*r).map(|(n, _, _)| n.clone()).collect();
+                if !stopped_svcs.is_empty() {
+                    let count_sub = format!("{} {}", stopped_svcs.len(), tr("services"));
+                    l.button(tr("Restore services"), &count_sub, tr("Start"), Act::RestoreServices(stopped_svcs));
+                }
+                for (name, display, running) in managed_svcs {
+                    let status = if running { tr("Running") } else { tr("Off") };
+                    let action_lbl = if running { tr("Stop") } else { tr("Start") };
+                    l.button(&display, status, action_lbl, Act::ToggleService(name, !running));
+                }
                 for rule in &cfg.optimize.custom_helpers {
                     let gone = rule.clone();
                     l.button(rule, tr("Custom helper rule"), tr("Remove"), Act::Set(Rc::new(move |c| c.optimize.custom_helpers.retain(|x| x != &gone))));

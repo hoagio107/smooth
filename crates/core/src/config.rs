@@ -277,8 +277,6 @@ pub struct OptimizeConfig {
     pub stop_updaters: bool,
     /// Stop Windows Search (`WSearch`) on Optimize.
     pub stop_search: bool,
-    /// Show individual Start/Stop service pills inside the Memory & Processor popovers.
-    pub show_service_controls: bool,
     /// Use Argus as the integrated Task Manager across Smooth (bar menu, Search, and stats popovers).
     pub use_argus: bool,
     /// Show a one-click End task button beside non-protected processes in Memory & Processor popovers.
@@ -300,7 +298,6 @@ impl Default for OptimizeConfig {
             stop_spooler: true,
             stop_updaters: true,
             stop_search: false,
-            show_service_controls: true,
             use_argus: false,
             stats_end_task: false,
             custom_helpers: vec![],

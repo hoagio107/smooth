@@ -417,6 +417,7 @@ impl NotoTasksStore {
             }
             store.workspace = Some(ws);
         }
+        store.merge_focus_sessions_with_snapshot();
         store
     }
 
@@ -457,6 +458,19 @@ impl NotoTasksStore {
                 self.focus_sessions = prefs.focus_sessions;
             }
         }
+        self.merge_focus_sessions_with_snapshot();
+    }
+
+    fn merge_focus_sessions_with_snapshot(&mut self) {
+        if let Some(tomb) = self.snapshot.tombstones.as_ref() {
+            self.focus_sessions.retain(|s| !tomb.focus_sessions.contains_key(&s.id));
+        }
+        for rec in &self.snapshot.focus_sessions {
+            if !self.focus_sessions.iter().any(|s| s.id == rec.id) {
+                self.focus_sessions.push(rec.clone());
+            }
+        }
+        self.focus_sessions.sort_by_key(|s| s.ended_at_ms);
     }
 
     fn save(&mut self) {
@@ -1056,6 +1070,7 @@ impl NotoTasksStore {
             duration_minutes: mins,
             is_stopwatch: false,
         };
+        let mut persisted_prefs = false;
         if let Some(p) = &self.prefs_path {
             if let Some(w) = &self.prefs_watcher {
                 w.mark_self_write();
@@ -1068,10 +1083,22 @@ impl NotoTasksStore {
                     w.mark_self_write();
                 }
                 self.focus_sessions = saved.focus_sessions;
-                return Some(rec);
+                persisted_prefs = true;
             }
         }
-        self.focus_sessions.push(rec.clone());
+        if !persisted_prefs {
+            self.focus_sessions.push(rec.clone());
+        }
+        if let Some(tomb) = self.snapshot.tombstones.as_mut() {
+            tomb.focus_sessions.remove(&rec.id);
+        }
+        if !self.snapshot.focus_sessions.iter().any(|s| s.id == rec.id) {
+            self.snapshot.focus_sessions.push(rec.clone());
+        }
+        self.snapshot.focus_sessions.sort_by_key(|s| std::cmp::Reverse(s.ended_at_ms));
+        self.snapshot.focus_sessions.truncate(500);
+        self.save();
+        self.merge_focus_sessions_with_snapshot();
         Some(rec)
     }
 }
@@ -1295,6 +1322,22 @@ mod tests {
         let reloaded = load_desktop_prefs(&tmp).expect("reload prefs");
         assert_eq!(reloaded.focus_sessions.len(), 1);
         assert_eq!(reloaded.focus_sessions[0].task_id.as_deref(), Some("t-focus"));
+        assert_eq!(st.snapshot.focus_sessions.len(), 1);
+        assert_eq!(st.snapshot.focus_sessions[0].id, rec.id);
+
+        // Sessions arriving via tasks.json (e.g. from Android/pCloud) merge into Smooth's view.
+        st.snapshot.focus_sessions.push(FocusSessionRecord {
+            id: "from-mobile".into(),
+            task_id: Some("t-focus".into()),
+            label: "Mobile focus".into(),
+            started_at_ms: 1_767_000_000_000,
+            ended_at_ms: 1_767_000_900_000,
+            duration_minutes: 15,
+            is_stopwatch: false,
+        });
+        st.merge_focus_sessions_with_snapshot();
+        assert_eq!(st.task_focus_minutes("t-focus"), 40);
+
         let _ = std::fs::remove_file(&tmp);
         if let Some(name) = tmp.file_name().and_then(|n| n.to_str()) {
             let _ = std::fs::remove_file(tmp.with_file_name(format!("{name}.lock")));

@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "notoplus-domain"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "notoplus-storage"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "log",
  "notify",
