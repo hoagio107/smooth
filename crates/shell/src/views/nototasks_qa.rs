@@ -40,7 +40,7 @@ pub fn draw_composer(ui: &mut Ui, a: &mut Rect) {
     let card_h = compute_card_height(ui.st, !hints.is_empty(), !chips.is_empty(), prop_rows);
 
     let card_r = a.cut_bottom(card_h);
-    ui.out.popups.push(PopupSpec { key: "noto-qa-card".into(), kind: PopupKind::NotoQaCard, rect: card_r, origin: (fab.cx(), card_r.bottom()) });
+    ui.out.popups.push(PopupSpec { key: "noto-qa-card".into(), kind: PopupKind::QaCard, rect: card_r, origin: (fab.cx(), card_r.bottom()) });
 
     // 3. If a sub-popover is open, float it DIRECTLY above its exact trigger button `(x, y)` on its own animated GPU layer.
     if qa.active_sub != QaSub::None {
@@ -55,7 +55,7 @@ pub fn draw_composer(ui: &mut Ui, a: &mut Rect) {
         let pop_r = rect(pop_x, pop_y, sub_w, clamped_h);
         ui.out.popups.push(PopupSpec {
             key: format!("noto-qa-sub-{:?}", qa.active_sub),
-            kind: PopupKind::NotoQaSub(qa.active_sub),
+            kind: PopupKind::QaSub(qa.active_sub),
             rect: pop_r,
             origin: ((ax + 16.0).clamp(pop_r.x, pop_r.right()), pop_r.bottom()),
         });
@@ -70,16 +70,19 @@ pub fn draw_composer(ui: &mut Ui, a: &mut Rect) {
 /// Paints an individual animated popup layer in page coordinates and collects its interactive spots/edits.
 pub fn draw_popup(ui: &mut Ui, kind: PopupKind, r: Rect) {
     match kind {
-        PopupKind::NotoQaCard => {
+        PopupKind::QaCard => {
             let title_text = ui.st.draft(Field::NotoTask);
             let hints = ui.st.noto.token_hints(title_text);
             let chips = ui.st.noto.nlp_preview_chips(title_text);
             let _ = draw_card(ui, r, &hints, &chips);
         }
-        PopupKind::NotoQaSub(sub) => {
+        PopupKind::QaSub(sub) => {
             // Full-panel dismiss backdrop sits strictly between the card spots and this sub-popover's spots.
             ui.spot(rect(0.0, 0.0, ui.ctx.w, ui.ctx.h), tr("Close"), 0.0, Act::NotoQa(QaAct::CloseSub)).glow = None;
             draw_sub_popover(ui, r, sub);
+        }
+        PopupKind::ProjectPicker => {
+            super::nototasks::draw_project_picker_popup(ui, r);
         }
     }
 }
@@ -364,7 +367,7 @@ fn popover_surface(c: smooth_core::color::Palette) -> Color {
     }
 }
 
-fn sub_popover_surface(c: smooth_core::color::Palette) -> Color {
+pub(super) fn sub_popover_surface(c: smooth_core::color::Palette) -> Color {
     if c.dark {
         c.solid.mix(Color::WHITE, 0.11).alpha(1.0)
     } else {

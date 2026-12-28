@@ -163,8 +163,9 @@ impl PartialEq for Drawn {
 /// Which in-page floating overlay layer to render on its own animated compositor visual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupKind {
-    NotoQaCard,
-    NotoQaSub(crate::nototasks::QaSub),
+    QaCard,
+    QaSub(crate::nototasks::QaSub),
+    ProjectPicker,
 }
 
 /// An animated in-page floating layer (pops in/out with GPU spring scale + slide + fade).

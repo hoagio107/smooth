@@ -154,7 +154,7 @@ pub fn key(st: &State, w: &What) -> Key {
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
-        What::NotoTasks => ("nototasks".into(), format!("{:?}:{:?}:{:?}:{}", st.noto.effective_tab(&st.cfg.nototasks), st.noto.filter, st.noto.project_scope, st.noto.search_open)),
+        What::NotoTasks => ("nototasks".into(), format!("{:?}:{:?}:{:?}:{}", st.noto.effective_tab(&st.cfg.nototasks), st.noto.filter, st.noto.selected_project_id, st.noto.search_open)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),

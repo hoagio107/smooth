@@ -38,12 +38,8 @@ pub enum TasksFilter {
     All,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProjectScope {
-    Inbox,
-    All,
-    Project(String),
-}
+pub const PROJECT_PICKER_ROW_H: f32 = 38.0;
+pub const PROJECT_PICKER_MAX_VISIBLE_ROWS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectOverview {
@@ -422,7 +418,9 @@ pub struct NotoTasksStore {
     pub month: bool,
     pub tab: NotoTab,
     pub filter: TasksFilter,
-    pub project_scope: Option<ProjectScope>,
+    pub selected_project_id: Option<String>,
+    pub project_picker_open: bool,
+    pub project_picker_scroll: f32,
     pub search_open: bool,
     pub expanded_task_id: Option<String>,
     pub show_completed: bool,
@@ -447,7 +445,9 @@ impl NotoTasksStore {
             month: false,
             tab: NotoTab::Tasks,
             filter: TasksFilter::Day,
-            project_scope: None,
+            selected_project_id: None,
+            project_picker_open: false,
+            project_picker_scroll: 0.0,
             search_open: false,
             expanded_task_id: None,
             show_completed: false,
@@ -469,7 +469,25 @@ impl NotoTasksStore {
         }
     }
 
-    /// Returns the currently focused project ID (when drilled into a specific project) so `+` pre-selects it.
+    /// Resolves the active project ID for Projects mode: honors the user's explicit selection
+    /// while it still exists, otherwise falls back automatically to the first active project.
+    pub fn resolved_project_id(&self) -> Option<String> {
+        let active = self.active_projects();
+        if let Some(sel) = self.selected_project_id.as_deref() {
+            if active.iter().any(|p| p.id == sel) {
+                return Some(sel.to_string());
+            }
+        }
+        active.first().map(|p| p.id.clone())
+    }
+
+    /// Returns the overview (name, color, open/completed counts) for the resolved active project.
+    pub fn resolved_project_overview(&self) -> Option<ProjectOverview> {
+        let pid = self.resolved_project_id()?;
+        self.project_overviews().into_iter().find(|p| p.id == pid)
+    }
+
+    /// Returns the currently focused project ID so `+` pre-selects it when in Projects mode.
     pub fn active_project_context(&self, cfg: &NotoTasksCfg) -> Option<String> {
         let in_projects = match self.effective_tab(cfg) {
             NotoTab::Projects => true,
@@ -479,17 +497,13 @@ impl NotoTasksStore {
         if !in_projects {
             return None;
         }
-        match &self.project_scope {
-            Some(ProjectScope::Project(id)) => Some(id.clone()),
-            _ => None,
-        }
+        self.resolved_project_id()
     }
 
     /// Returns `true` when the user is viewing Inbox (unscheduled tasks), so `+` leaves date empty by default.
     pub fn is_inbox_context(&self, cfg: &NotoTasksCfg) -> bool {
         match self.effective_tab(cfg) {
-            NotoTab::Projects => matches!(self.project_scope, Some(ProjectScope::Inbox)),
-            NotoTab::Tasks if cfg.layout == NotoLayout::Chips => self.filter == TasksFilter::Inbox || (self.filter == TasksFilter::Projects && matches!(self.project_scope, Some(ProjectScope::Inbox))),
+            NotoTab::Tasks if cfg.layout == NotoLayout::Chips => self.filter == TasksFilter::Inbox,
             _ => false,
         }
     }
@@ -590,7 +604,9 @@ impl NotoTasksStore {
         self.focus_task_id = None;
         self.focus_task_title = None;
         self.focus_started_ms = None;
-        self.project_scope = None;
+        self.selected_project_id = None;
+        self.project_picker_open = false;
+        self.project_picker_scroll = 0.0;
         self.qa.editing_task_id = None;
         self.qa.project_id = None;
         self.qa.open = false;
@@ -761,10 +777,21 @@ impl NotoTasksStore {
         self.snapshot.tasks.iter().filter(|t| !t.completed && !t.is_trashed() && !t.is_cancelled() && t.parent_id.is_none()).count()
     }
 
-    pub fn project_name_and_color(&self, project_id: &str) -> Option<(String, Color)> {
-        let p = self.snapshot.projects.iter().find(|p| p.id == project_id)?;
-        let col = p.color.as_deref().and_then(Color::parse).unwrap_or(rgb(0x4772FA));
-        Some((p.name.clone(), col))
+    /// Active projects filtered case-insensitively by `query` (returns all active projects when empty).
+    pub fn filtered_project_overviews(&self, query: &str) -> Vec<ProjectOverview> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.project_overviews();
+        }
+        self.project_overviews().into_iter().filter(|p| p.name.to_lowercase().contains(&q)).collect()
+    }
+
+    /// Clamps dropdown scroll offset cleanly within `0..=max_scroll` for `total_rows`.
+    pub fn clamp_project_picker_scroll(scroll: f32, total_rows: usize, visible_h: f32, row_h: f32) -> (f32, f32) {
+        let total_h = total_rows as f32 * row_h;
+        let max_scroll = (total_h - visible_h.max(0.0)).max(0.0);
+        let safe_scroll = if scroll.is_finite() { scroll } else { 0.0 };
+        (safe_scroll.clamp(0.0, max_scroll), max_scroll)
     }
 
     /// Active projects with open and completed root task counts.
@@ -1941,15 +1968,23 @@ mod tests {
         // 4. Active project / Inbox context in both Tabs and Chips layouts.
         let mut cfg = NotoTasksCfg::default();
         st.tab = NotoTab::Projects;
-        st.project_scope = Some(ProjectScope::Project(pid.clone()));
+        // Auto-selects the first active project even before an explicit selection is made.
+        assert_eq!(st.resolved_project_id().as_deref(), Some(pid.as_str()));
         assert_eq!(st.active_project_context(&cfg).as_deref(), Some(pid.as_str()));
         assert!(!st.is_inbox_context(&cfg));
+
+        // Explicit stale/deleted project ID gracefully falls back to the first active project.
+        st.selected_project_id = Some("deleted-proj".into());
+        assert_eq!(st.resolved_project_id().as_deref(), Some(pid.as_str()));
+        st.selected_project_id = Some(pid.clone());
+        assert_eq!(st.active_project_context(&cfg).as_deref(), Some(pid.as_str()));
 
         cfg.layout = NotoLayout::Chips;
         st.filter = TasksFilter::Inbox;
         assert!(st.is_inbox_context(&cfg));
         st.filter = TasksFilter::Projects;
         assert_eq!(st.active_project_context(&cfg).as_deref(), Some(pid.as_str()));
+        assert!(!st.is_inbox_context(&cfg));
 
         // 5. Move overdue to today preserves explicit 14:30 time-of-day.
         assert_eq!(st.move_overdue_to_today(today), 1);
@@ -2025,8 +2060,42 @@ mod tests {
         st.clear_cross_account_state();
         assert!(st.focus_sessions.is_empty());
         assert!(st.focus_task_id.is_none());
-        assert!(st.project_scope.is_none());
+        assert!(st.selected_project_id.is_none());
+        assert!(!st.project_picker_open);
+        assert_eq!(st.project_picker_scroll, 0.0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn project_picker_filters_case_insensitively_and_clamps_scroll_for_many_projects() {
+        let today = Date::new(2026, 12, 28);
+        let mut st = NotoTasksStore::empty(today);
+        for i in 1..=12 {
+            let name = if i == 11 { "Công việc quan trọng".to_string() } else { format!("Project {i:02}") };
+            assert!(st.create_project_inline(&name).is_some());
+        }
+
+        let all = st.filtered_project_overviews("   ");
+        assert_eq!(all.len(), 12);
+        let vn = st.filtered_project_overviews("QUAN TRỌNG");
+        assert_eq!(vn.len(), 1);
+        assert_eq!(vn[0].name, "Công việc quan trọng");
+        let numbered = st.filtered_project_overviews("project 0");
+        assert_eq!(numbered.len(), 9);
+        assert!(st.filtered_project_overviews("nonexistent").is_empty());
+
+        // Scroll math clamps cleanly for 12 rows inside a 6-row viewport (6 * 38 = 228px).
+        let vis_h = PROJECT_PICKER_MAX_VISIBLE_ROWS as f32 * PROJECT_PICKER_ROW_H;
+        let (s0, max_s) = NotoTasksStore::clamp_project_picker_scroll(-50.0, 12, vis_h, PROJECT_PICKER_ROW_H);
+        assert_eq!(s0, 0.0);
+        assert_eq!(max_s, 6.0 * PROJECT_PICKER_ROW_H);
+        let (s_end, _) = NotoTasksStore::clamp_project_picker_scroll(9999.0, 12, vis_h, PROJECT_PICKER_ROW_H);
+        assert_eq!(s_end, max_s);
+        let (s_nan, _) = NotoTasksStore::clamp_project_picker_scroll(f32::NAN, 12, vis_h, PROJECT_PICKER_ROW_H);
+        assert_eq!(s_nan, 0.0);
+        // <= 6 rows has zero scrollable range.
+        let (s_small, max_small) = NotoTasksStore::clamp_project_picker_scroll(40.0, 4, vis_h, PROJECT_PICKER_ROW_H);
+        assert_eq!((s_small, max_small), (0.0, 0.0));
     }
 }

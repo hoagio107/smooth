@@ -228,32 +228,65 @@ impl App {
             Act::NotoTab(t) => {
                 self.set_field(None);
                 self.st.noto.tab = t;
+                self.st.noto.project_picker_open = false;
+                self.st.noto.project_picker_scroll = 0.0;
+                self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
                 self.dirty |= topic::VIEW;
             }
             Act::NotoFilter(f) => {
                 self.set_field(None);
                 self.st.noto.filter = f;
-                if f != crate::nototasks::TasksFilter::Projects {
-                    self.st.noto.project_scope = None;
-                }
+                self.st.noto.project_picker_open = false;
+                self.st.noto.project_picker_scroll = 0.0;
+                self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
                 self.dirty |= topic::VIEW | topic::LISTS;
             }
-            Act::NotoProjectOpen(scope) => {
+            Act::NotoProjectPickerToggle => {
+                self.st.noto.project_picker_open ^= true;
+                self.st.noto.project_picker_scroll = 0.0;
+                self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
+                if self.st.noto.project_picker_open {
+                    self.st.noto.qa.open = false;
+                    self.st.noto.qa.active_sub = crate::nototasks::QaSub::None;
+                    self.st.noto.qa.editing_task_id = None;
+                    self.set_field(Some(Field::NotoNewProject));
+                } else if self.st.field == Some(Field::NotoNewProject) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::NotoProjectPickerClose => {
+                self.st.noto.project_picker_open = false;
+                self.st.noto.project_picker_scroll = 0.0;
+                self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
+                if self.st.field == Some(Field::NotoNewProject) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::NotoProjectSelect(pid) => {
                 self.set_field(None);
-                self.st.noto.project_scope = scope;
+                self.st.noto.selected_project_id = Some(pid);
+                self.st.noto.project_picker_open = false;
+                self.st.noto.project_picker_scroll = 0.0;
+                self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
                 self.st.noto.expanded_task_id = None;
-                self.dirty |= topic::VIEW | topic::LISTS;
+                self.dirty |= topic::VIEW | topic::LISTS | topic::EDIT;
             }
             Act::NotoProjectCreate => {
                 let name = self.st.draft(Field::NotoNewProject).to_string();
                 if let Some(pid) = self.st.noto.create_project_inline(&name) {
                     self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
-                    self.st.noto.project_scope = Some(crate::nototasks::ProjectScope::Project(pid));
+                    self.st.noto.selected_project_id = Some(pid);
+                    self.st.noto.project_picker_open = false;
+                    self.st.noto.project_picker_scroll = 0.0;
+                    self.st.noto.expanded_task_id = None;
                     self.set_field(None);
                     self.dirty |= topic::EDIT | topic::LISTS | topic::VIEW;
                 }
             }
             Act::NotoSearchToggle => {
+                self.st.noto.project_picker_open = false;
                 self.st.noto.search_open ^= true;
                 if self.st.noto.search_open {
                     self.set_field(Some(Field::NotoSearch));
@@ -281,6 +314,7 @@ impl App {
             }
             Act::NotoDay(d) => {
                 self.st.noto.day = d;
+                self.st.noto.project_picker_open = false;
                 if self.st.cfg.nototasks.layout == smooth_core::config::NotoLayout::Chips {
                     self.st.noto.filter = crate::nototasks::TasksFilter::Day;
                 } else if self.st.noto.tab == crate::nototasks::NotoTab::Projects {
@@ -819,7 +853,11 @@ impl App {
             }
             Field::NotoSearch => {}
             Field::NotoNewProject => {
-                self.act(Act::NotoProjectCreate, self.keyboard());
+                if self.st.noto.can_create_project(&text).is_some() {
+                    self.act(Act::NotoProjectCreate, self.keyboard());
+                } else if let Some(first) = self.st.noto.filtered_project_overviews(&text).into_iter().next() {
+                    self.act(Act::NotoProjectSelect(first.id), self.keyboard());
+                }
             }
             Field::NotoInlineSubtask => {
                 if let Some(pid) = self.st.noto.expanded_task_id.clone() {
@@ -995,6 +1033,7 @@ impl App {
                     self.st.noto.qa.active_sub = QaSub::None;
                     self.set_field(None);
                 } else {
+                    self.st.noto.project_picker_open = false;
                     let day = self.st.noto.day;
                     self.st.noto.qa.clear_all(day);
                     self.clear_qa_fields();

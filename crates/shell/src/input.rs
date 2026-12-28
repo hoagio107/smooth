@@ -353,6 +353,17 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
+        if self.panel() == Some(&What::NotoTasks) && self.st.noto.project_picker_open {
+            let dismiss_proj = match hit {
+                Some((Slot::Pop, Some(Place::Body(_)))) | Some((Slot::Pop, None)) => true,
+                Some((Slot::Pop, Some(p))) => self.screens[n].spot(Slot::Pop, p).is_some_and(|(s, _)| matches!(s.act, Act::NotoProjectPickerClose)),
+                _ => false,
+            };
+            if dismiss_proj {
+                self.act(Act::NotoProjectPickerClose, self.keyboard());
+                return;
+            }
+        }
         if self.panel() == Some(&What::NotoTasks) && self.st.noto.qa.active_sub != crate::nototasks::QaSub::None {
             let dismiss_sub = match hit {
                 Some((Slot::Pop, Some(Place::Body(_)))) | Some((Slot::Pop, None)) => true,
@@ -658,6 +669,17 @@ impl App {
             }
             return;
         }
+        if slot == Slot::Pop && self.panel() == Some(&What::NotoTasks) && self.st.noto.project_picker_open {
+            let count = self.st.noto.filtered_project_overviews(self.st.draft(Field::NotoNewProject)).len();
+            let vis_h = (count.min(crate::nototasks::PROJECT_PICKER_MAX_VISIBLE_ROWS) as f32) * crate::nototasks::PROJECT_PICKER_ROW_H;
+            let (next, _) =
+                crate::nototasks::NotoTasksStore::clamp_project_picker_scroll(self.st.noto.project_picker_scroll - delta as f32 / 120.0 * 64.0, count, vis_h, crate::nototasks::PROJECT_PICKER_ROW_H);
+            if (next - self.st.noto.project_picker_scroll).abs() > 0.01 {
+                self.st.noto.project_picker_scroll = next;
+                self.dirty |= topic::VIEW;
+            }
+            return;
+        }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
             s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
@@ -820,6 +842,10 @@ impl App {
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
             Field::NotoSearch => self.dirty |= topic::LISTS | topic::VIEW,
+            Field::NotoNewProject => {
+                self.st.noto.project_picker_scroll = 0.0;
+                self.dirty |= topic::VIEW;
+            }
             _ => {}
         }
     }
@@ -840,6 +866,10 @@ impl App {
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if self.panel() == Some(&What::NotoTasks) && self.st.noto.project_picker_open => {
+                self.act(Act::NotoProjectPickerClose, self.keyboard());
+                return;
+            }
             VK_ESCAPE if self.panel() == Some(&What::NotoTasks) && self.st.noto.qa.open => {
                 if self.st.noto.qa.active_sub != crate::nototasks::QaSub::None {
                     self.st.noto.qa.active_sub = crate::nototasks::QaSub::None;

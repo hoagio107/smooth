@@ -1,8 +1,9 @@
 //! Dedicated Lunar Calendar + NotoTasks (Tasks, Projects, Habits & Pomodoro) panel.
-use crate::nototasks::{HabitItem, NotoTab, NotoTasksStore, ProjectOverview, ProjectScope, TaskDetail, TaskItem, TasksFilter};
+use crate::nototasks::{HabitItem, NotoTab, NotoTasksStore, TaskDetail, TaskItem, TasksFilter, PROJECT_PICKER_MAX_VISIBLE_ROWS, PROJECT_PICKER_ROW_H};
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
+use smooth_core::color::Color;
 use smooth_core::config::NotoLayout;
 use smooth_core::date::{countdown, Date};
 use smooth_core::i18n::{month, tr, weekday_short};
@@ -15,9 +16,7 @@ const DAY_H: f32 = 52.0;
 const TASK_ROW_H: f32 = 54.0;
 const SECTION_H: f32 = 30.0;
 const HABIT_ROW_H: f32 = 56.0;
-const PROJECT_ROW_H: f32 = 50.0;
-const SMART_CARDS_H: f32 = 52.0;
-const NEW_PROJECT_H: f32 = 40.0;
+const NEW_PROJECT_H: f32 = 36.0;
 
 fn weeks(st: &State) -> usize {
     if !st.noto.month {
@@ -96,13 +95,8 @@ fn task_list_height(st: &State, sh: &Shared, body_w: f32, overdue: &[TaskItem], 
 fn active_task_groups(st: &State, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>, Vec<TaskItem>) {
     let cfg = &st.cfg.nototasks;
     if is_projects_mode(st) {
-        return match &st.noto.project_scope {
-            Some(ProjectScope::Inbox) => {
-                let (active, completed) = st.noto.tasks_for_inbox(today);
-                (Vec::new(), active, completed)
-            }
-            Some(ProjectScope::All) => st.noto.tasks_for_all(today),
-            Some(ProjectScope::Project(pid)) => st.noto.tasks_for_project(pid, today),
+        return match st.noto.resolved_project_id() {
+            Some(pid) => st.noto.tasks_for_project(&pid, today),
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
     }
@@ -118,6 +112,19 @@ fn active_task_groups(st: &State, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>,
         };
     }
     st.noto.tasks_for_day(st.noto.day, today)
+}
+
+/// Computes `(total_block_w, bar_w)` for the right-side project progress indicator,
+/// strictly capped at `<= 50%` of the header row width (`row_w`).
+fn project_progress_block_width(row_w: f32, ratio_w: f32) -> (f32, f32) {
+    let max_w = (row_w * 0.5).floor().max(0.0);
+    let ratio_clamped = ratio_w.min(max_w);
+    let bar_w = (max_w - ratio_clamped - 8.0).clamp(0.0, 116.0);
+    if bar_w >= 24.0 {
+        ((bar_w + 8.0 + ratio_clamped).min(max_w), bar_w)
+    } else {
+        (ratio_clamped, 0.0)
+    }
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -286,12 +293,12 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(8.0);
     }
 
-    // 5. Project drilldown back-bar (shared across Option 1 Projects tab & Option 2 Projects chip).
+    // 5. Single-layer Project selector dropdown + right-side progress bar (<= 1/2 row width).
     if is_projects_mode(st) {
-        if let Some(scope) = &st.noto.project_scope {
-            draw_project_breadcrumb(ui, a.cut_top(34.0), scope);
-            a.cut_top(6.0);
-        }
+        let max_bottom = a.bottom();
+        let hdr_r = a.cut_top(36.0);
+        draw_project_header(ui, hdr_r, max_bottom);
+        a.cut_top(8.0);
     }
 
     // 6. Floating (+) FAB + Add/Edit Task composer card & 8 sub-popovers on Tasks/Projects views.
@@ -302,10 +309,8 @@ pub fn draw(ui: &mut Ui) {
     // 7. Scrollable body or empty state.
     match active_tab {
         NotoTab::Tasks | NotoTab::Projects => {
-            if is_projects_mode(st) && st.noto.project_scope.is_none() {
-                let overviews = st.noto.project_overviews();
-                let total_h = SMART_CARDS_H + 10.0 + SECTION_H + NEW_PROJECT_H + 6.0 + (overviews.len() as f32 * PROJECT_ROW_H).max(52.0);
-                ui.out.body = Some((a, total_h + 8.0));
+            if is_projects_mode(st) && st.noto.resolved_project_id().is_none() {
+                ui.empty(a, g::FOLDER, tr("Projects"), tr("New project..."));
             } else {
                 let (overdue, active, completed) = active_task_groups(st, today);
                 let total_h = task_list_height(st, ui.p.shared(), a.w, &overdue, &active, &completed);
@@ -349,37 +354,187 @@ fn draw_filter_chips(ui: &mut Ui, r: Rect, items: &[(String, bool, Act)]) {
     }
 }
 
-fn draw_project_breadcrumb(ui: &mut Ui, mut r: Rect, scope: &ProjectScope) {
+fn draw_project_header(ui: &mut Ui, mut r: Rect, max_bottom: f32) {
     let (st, c) = (ui.st, ui.c);
-    let back_lbl = tr("Projects");
-    let back_w = ui.p.measure(back_lbl, 12.5, 600) + 30.0;
-    let mut back_r = r.cut_left(back_w);
-    ui.p.fill(back_r, 9.0, c.track);
-    ui.spot(back_r, back_lbl, 9.0, Act::NotoProjectOpen(None));
-    back_r = back_r.inset(7.0, 0.0);
-    ui.p.icon(g::BACK, back_r.cut_left(15.0), 12.5, c.dim);
-    back_r.cut_left(4.0);
-    ui.text(back_lbl, back_r, 12.5, 600, c.text);
+    let full_r = r;
+    let open = st.noto.project_picker_open;
+    let active = st.noto.resolved_project_overview();
 
-    r.cut_left(10.0);
-    match scope {
-        ProjectScope::Inbox => {
-            ui.p.icon(g::INBOX, r.cut_left(18.0), 14.5, c.accent);
-            r.cut_left(6.0);
-            ui.text(tr("Inbox"), r, 14.0, 600, c.text);
+    // Right side: Project progress bar + ratio badge (strictly <= 1/2 row width).
+    if let Some(proj) = &active {
+        let total = proj.open + proj.completed;
+        let ratio_lbl = format!("{}/{total}", proj.completed);
+        let ratio_w = ui.p.measure(&ratio_lbl, 12.0, 600) + 14.0;
+        let (block_w, bar_w) = project_progress_block_width(full_r.w, ratio_w);
+        let mut prog_r = r.cut_right(block_w);
+
+        let badge_w = ratio_w.min(prog_r.w);
+        let badge = prog_r.cut_right(badge_w).center(badge_w, 22.0);
+        ui.p.fill(badge, 11.0, if proj.open > 0 { proj.color.alpha(0.18) } else { c.track });
+        ui.center(&ratio_lbl, badge, 12.0, 600, if proj.open > 0 { proj.color } else { c.dim });
+
+        if bar_w > 0.0 {
+            prog_r.cut_right(8.0);
+            let track = prog_r.center(prog_r.w.min(bar_w), 6.0);
+            ui.p.fill(track, 3.0, c.track);
+            if total > 0 && proj.completed > 0 {
+                let pct = (proj.completed as f32 / total as f32).clamp(0.0, 1.0);
+                ui.p.fill(rect(track.x, track.y, (track.w * pct).max(6.0), track.h), 3.0, proj.color);
+            }
         }
-        ProjectScope::All => {
-            ui.p.icon(g::LIST, r.cut_left(18.0), 14.5, c.accent);
-            r.cut_left(6.0);
-            ui.text(tr("All tasks"), r, 14.0, 600, c.text);
+        r.cut_right(10.0);
+    }
+
+    // Left side: [color dot] Project name [chevron] dropdown trigger button.
+    let (label, dot_col) = match &active {
+        Some(p) => (p.name.as_str(), Some(p.color)),
+        None => (tr("New project"), None),
+    };
+    let name_w = ui.p.measure(label, 14.0, 600);
+    let left_max = r.w.max(64.0);
+    let btn_w = (10.0 + 14.0 + 6.0 + name_w + 6.0 + 16.0 + 8.0).clamp(96.0_f32.min(left_max), left_max);
+    let btn_r = r.cut_left(btn_w);
+    ui.p.fill(btn_r, 10.0, if open { c.accent.alpha(0.16) } else { c.card });
+    ui.p.stroke(btn_r, 10.0, 1.0, if open { c.accent.alpha(0.50) } else { c.line });
+    ui.spot(btn_r, label, 10.0, Act::NotoProjectPickerToggle).role = Role::Toggle(open);
+
+    let mut inner = btn_r.inset(10.0, 0.0);
+    if let Some(col) = dot_col {
+        let dot = inner.cut_left(12.0);
+        ui.p.circle(dot.cx(), dot.cy(), 4.5, col);
+    } else {
+        ui.p.icon(g::FOLDER, inner.cut_left(14.0), 13.5, c.dim);
+    }
+    inner.cut_left(6.0);
+    ui.p.icon(if open { g::UP } else { g::DOWN }, inner.cut_right(16.0), 11.0, if open { c.accent } else { c.dim });
+    inner.cut_right(4.0);
+    ui.text(label, inner, 14.0, 600, c.text);
+
+    // Queue animated floating dropdown directly below the project selector trigger.
+    if open {
+        let q = st.draft(Field::NotoNewProject);
+        let filtered = st.noto.filtered_project_overviews(q);
+        let can_create = st.noto.can_create_project(q).is_some();
+        let rows_h = if filtered.is_empty() { 36.0 } else { filtered.len().min(PROJECT_PICKER_MAX_VISIBLE_ROWS) as f32 * PROJECT_PICKER_ROW_H };
+        let create_h = if can_create { 43.0 } else { 0.0 };
+        let pop_w = (full_r.w * 0.72).clamp(256.0, 324.0).min(full_r.w);
+        let pop_y = btn_r.bottom() + 6.0;
+        let max_h = (max_bottom - pop_y - 8.0).max(120.0);
+        let pop_h = (20.0 + NEW_PROJECT_H + 11.0 + rows_h + create_h).min(max_h);
+        let pop_x = btn_r.x.clamp(full_r.x, (full_r.right() - pop_w).max(full_r.x));
+        let pop_r = rect(pop_x, pop_y, pop_w, pop_h);
+        ui.out.popups.push(PopupSpec { key: "noto-project-picker".into(), kind: PopupKind::ProjectPicker, rect: pop_r, origin: (btn_r.cx(), pop_r.y) });
+    }
+}
+
+/// Renders the animated searchable & scrollable dropdown list of projects + inline quick create.
+pub(super) fn draw_project_picker_popup(ui: &mut Ui, r: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    // Full-panel click-outside dismiss backdrop.
+    ui.spot(rect(0.0, 0.0, ui.ctx.w, ui.ctx.h), tr("Close"), 0.0, Act::NotoProjectPickerClose).glow = None;
+
+    // Soft elevation halo + elevated glass card surface matching Quick Add sub-popovers.
+    ui.p.fill(r.inset(-2.0, -2.0).offset(0.0, 3.0), 16.0, Color::BLACK.alpha(if c.dark { 0.34 } else { 0.14 }));
+    ui.p.fill(r, 14.0, super::nototasks_qa::sub_popover_surface(c));
+    ui.p.stroke(r, 14.0, 1.0, c.rim);
+    ui.spot(r, "", 14.0, Act::None).glow = None;
+
+    let mut inner = r.inset(10.0, 10.0);
+    let q = st.draft(Field::NotoNewProject).to_string();
+    let active_id = st.noto.resolved_project_id();
+    let filtered = st.noto.filtered_project_overviews(&q);
+    let new_project_name = st.noto.can_create_project(&q);
+
+    // 1. Top unified search / quick-create input (`Search or create project...`).
+    let mut top_r = inner.cut_top(NEW_PROJECT_H);
+    if new_project_name.is_some() {
+        let plus_r = top_r.cut_right(30.0).center(28.0, 28.0);
+        ui.p.fill(plus_r, 8.0, c.accent.alpha(0.18));
+        ui.p.icon(g::ADD, plus_r, 13.5, c.accent);
+        ui.spot(plus_r, tr("New project"), 8.0, Act::NotoProjectCreate);
+        top_r.cut_right(6.0);
+    }
+    ui.field(top_r, Field::NotoNewProject, tr("Search or create project..."), Some(g::SEARCH), 13.0);
+
+    inner.cut_top(5.0);
+    ui.p.fill(inner.cut_top(1.0), 0.0, c.line);
+    inner.cut_top(5.0);
+
+    // 2. Optional pinned "+ Create <name>" row at the bottom when query is a new project name.
+    if let Some(new_name) = new_project_name {
+        let mut cr = inner.cut_bottom(34.0);
+        inner.cut_bottom(4.0);
+        ui.p.fill(inner.cut_bottom(1.0), 0.0, c.line);
+        inner.cut_bottom(4.0);
+
+        ui.spot(cr, &new_name, 8.0, Act::NotoProjectCreate);
+        cr = cr.inset(8.0, 0.0);
+        ui.p.icon(g::ADD, cr.cut_left(18.0), 13.0, c.accent);
+        cr.cut_left(6.0);
+        ui.text(&format!("{} \"{new_name}\"", tr("Create")), cr, 13.0, 600, c.accent);
+    }
+
+    // 3. Scrollable & clipped project list viewport (supports unlimited projects).
+    let list_vp = inner;
+    if filtered.is_empty() {
+        ui.center(tr("No project"), rect(list_vp.x, list_vp.y, list_vp.w, 36.0_f32.min(list_vp.h)), 12.5, 400, c.dim);
+        return;
+    }
+
+    let (scroll, max_scroll) = NotoTasksStore::clamp_project_picker_scroll(st.noto.project_picker_scroll, filtered.len(), list_vp.h, PROJECT_PICKER_ROW_H);
+    let has_scrollbar = max_scroll > 0.5;
+    let content_w = if has_scrollbar { (list_vp.w - 8.0).max(60.0) } else { list_vp.w };
+
+    ui.p.clip(list_vp);
+    for (idx, proj) in filtered.iter().enumerate() {
+        let row_y = list_vp.y + idx as f32 * PROJECT_PICKER_ROW_H - scroll;
+        if row_y + PROJECT_PICKER_ROW_H < list_vp.y || row_y > list_vp.bottom() {
+            continue;
         }
-        ProjectScope::Project(pid) => {
-            let (name, col) = st.noto.project_name_and_color(pid).unwrap_or_else(|| (tr("Project").into(), c.accent));
-            let dot = r.cut_left(14.0);
-            ui.p.circle(dot.cx(), dot.cy(), 5.0, col);
-            r.cut_left(6.0);
-            ui.text(&name, r, 14.0, 600, c.text);
+        let full_row = rect(list_vp.x, row_y, content_w, PROJECT_PICKER_ROW_H);
+        let selected = active_id.as_deref() == Some(proj.id.as_str());
+        let hit = rect(full_row.x, full_row.y + 1.0, full_row.w, full_row.h - 2.0);
+        if selected {
+            ui.p.fill(hit, 9.0, c.accent.alpha(0.16));
         }
+
+        // Clip interactive hit rect strictly to `list_vp` so partially scrolled rows never capture outside clicks.
+        let hit_top = hit.y.max(list_vp.y);
+        let hit_bot = hit.bottom().min(list_vp.bottom());
+        if hit_bot > hit_top {
+            let vis_hit = rect(hit.x, hit_top, hit.w, hit_bot - hit_top);
+            ui.spot(vis_hit, &proj.name, 9.0, Act::NotoProjectSelect(proj.id.clone())).role = Role::Radio(selected);
+        }
+
+        let mut row = hit.inset(8.0, 0.0);
+        let dot = row.cut_left(14.0);
+        ui.p.circle(dot.cx(), dot.cy(), 4.5, proj.color);
+        row.cut_left(8.0);
+
+        if selected {
+            ui.p.icon(g::CHECK, row.cut_right(16.0), 12.5, c.accent);
+            row.cut_right(6.0);
+        }
+        let total = proj.open + proj.completed;
+        let count_lbl = format!("{}/{total}", proj.completed);
+        let cw = ui.p.measure(&count_lbl, 11.5, 600) + 12.0;
+        let badge = row.cut_right(cw).center(cw, 20.0);
+        ui.p.fill(badge, 10.0, if proj.open > 0 { proj.color.alpha(0.16) } else { c.track });
+        ui.center(&count_lbl, badge, 11.5, 600, if proj.open > 0 { proj.color } else { c.dim });
+        row.cut_right(6.0);
+
+        ui.text(&proj.name, row, 13.5, if selected { 600 } else { 400 }, if selected { c.accent } else { c.text });
+    }
+    ui.p.unclip();
+
+    // Subtle 3px vertical scrollbar thumb when list overflows.
+    if has_scrollbar {
+        let total_h = filtered.len() as f32 * PROJECT_PICKER_ROW_H;
+        let track_h = (list_vp.h - 4.0).max(16.0);
+        let thumb_h = ((list_vp.h / total_h) * track_h).clamp(24.0, track_h);
+        let thumb_y = list_vp.y + 2.0 + (scroll / max_scroll).clamp(0.0, 1.0) * (track_h - thumb_h);
+        let thumb = rect(list_vp.right() - 4.0, thumb_y, 3.0, thumb_h);
+        ui.p.fill(thumb, 1.5, c.dim.alpha(0.45));
     }
 }
 
@@ -699,88 +854,6 @@ fn draw_inline_detail(ui: &mut Ui, detail: &TaskDetail, outer: Rect, today: Date
     }
 }
 
-fn draw_projects_directory(ui: &mut Ui, a: &mut Rect) {
-    let (st, c) = (ui.st, ui.c);
-
-    // 1. Smart list cards: Inbox & All tasks side-by-side.
-    let cards = a.cut_top(SMART_CARDS_H).columns(2, 8.0);
-    let inbox_n = st.noto.inbox_count();
-    let all_n = st.noto.all_open_count();
-    for ((glyph, label, count, scope), card) in [(g::INBOX, tr("Inbox"), inbox_n, ProjectScope::Inbox), (g::LIST, tr("All tasks"), all_n, ProjectScope::All)].into_iter().zip(cards) {
-        ui.p.fill(card, 12.0, c.card);
-        ui.p.stroke(card, 12.0, 1.0, c.line);
-        ui.spot(card, label, 12.0, Act::NotoProjectOpen(Some(scope)));
-        let mut inner = card.inset(12.0, 0.0);
-        ui.p.icon(glyph, inner.cut_left(20.0), 16.0, c.accent);
-        inner.cut_left(8.0);
-        let cnt = count.to_string();
-        let cw = ui.p.measure(&cnt, 13.0, 600) + 14.0;
-        let badge = inner.cut_right(cw).center(cw, 24.0);
-        ui.p.fill(badge, 12.0, c.track);
-        ui.center(&cnt, badge, 12.5, 600, c.dim);
-        inner.cut_right(4.0);
-        ui.text(label, inner, 13.5, 600, c.text);
-    }
-    a.cut_top(10.0);
-
-    // 2. Projects section header + inline Quick Create Project input.
-    let overviews = st.noto.project_overviews();
-    ui.text(&format!("{} ({})", tr("Projects"), overviews.len()), a.cut_top(SECTION_H).inset(6.0, 0.0), 12.0, 600, c.dim);
-
-    let mut add_p = a.cut_top(NEW_PROJECT_H).inset(2.0, 3.0);
-    let plus_r = add_p.cut_right(32.0).center(30.0, 30.0);
-    ui.p.fill(plus_r, 8.0, c.track);
-    ui.p.icon(g::ADD, plus_r, 14.0, c.text);
-    ui.spot(plus_r, tr("New project"), 8.0, Act::NotoProjectCreate);
-    add_p.cut_right(6.0);
-    ui.field(add_p, Field::NotoNewProject, tr("New project..."), Some(g::FOLDER), 13.0);
-    a.cut_top(6.0);
-
-    // 3. Project rows with colored dot, open count, and completion progress bar.
-    if overviews.is_empty() {
-        ui.center(tr("No projects yet — type a name above to create one"), a.cut_top(48.0), 12.5, 400, c.dim);
-        return;
-    }
-    for proj in &overviews {
-        draw_project_row(ui, proj, a.cut_top(PROJECT_ROW_H));
-    }
-}
-
-fn draw_project_row(ui: &mut Ui, proj: &ProjectOverview, mut r: Rect) {
-    let c = ui.c;
-    let card = rect(r.x, r.y + 3.0, r.w, r.h - 6.0);
-    ui.p.fill(card, 11.0, c.card);
-    ui.spot(card, &proj.name, 11.0, Act::NotoProjectOpen(Some(ProjectScope::Project(proj.id.clone()))));
-
-    r = card.inset(12.0, 0.0);
-    let dot = r.cut_left(16.0);
-    ui.p.circle(dot.cx(), dot.cy(), 5.0, proj.color);
-    r.cut_left(8.0);
-
-    ui.p.icon(g::RIGHT, r.cut_right(16.0), 11.0, c.faint);
-    r.cut_right(6.0);
-
-    let total = proj.open + proj.completed;
-    let count_lbl = if total > 0 { format!("{}/{total}", proj.completed) } else { "0".into() };
-    let cw = ui.p.measure(&count_lbl, 12.0, 600) + 14.0;
-    let badge = r.cut_right(cw).center(cw, 22.0);
-    ui.p.fill(badge, 11.0, if proj.open > 0 { proj.color.alpha(0.18) } else { c.track });
-    ui.center(&count_lbl, badge, 12.0, 600, if proj.open > 0 { proj.color } else { c.dim });
-    r.cut_right(10.0);
-
-    if total > 0 {
-        ui.text(&proj.name, rect(r.x, r.y + 5.0, r.w, 20.0), 14.0, 500, c.text);
-        let bar = rect(r.x, r.y + 30.0, r.w.min(140.0), 4.0);
-        ui.p.fill(bar, 2.0, c.track);
-        let ratio = (proj.completed as f32 / total as f32).clamp(0.0, 1.0);
-        if ratio > 0.0 {
-            ui.p.fill(rect(bar.x, bar.y, (bar.w * ratio).max(4.0), bar.h), 2.0, proj.color);
-        }
-    } else {
-        ui.text(&proj.name, r, 14.0, 500, c.text);
-    }
-}
-
 fn draw_habit_row(ui: &mut Ui, item: &HabitItem, mut r: Rect) {
     let c = ui.c;
     let tint = item.color.unwrap_or(c.accent);
@@ -890,12 +963,8 @@ pub fn body(ui: &mut Ui) {
 
     match st.noto.effective_tab(cfg) {
         NotoTab::Tasks | NotoTab::Projects => {
-            if is_projects_mode(st) && st.noto.project_scope.is_none() {
-                draw_projects_directory(ui, &mut a);
-            } else {
-                let (overdue, active, completed) = active_task_groups(st, today);
-                draw_task_groups_body(ui, &mut a, &overdue, &active, &completed, today);
-            }
+            let (overdue, active, completed) = active_task_groups(st, today);
+            draw_task_groups_body(ui, &mut a, &overdue, &active, &completed, today);
         }
         NotoTab::Habits => {
             let habits = st.noto.habits_for_day(day);
@@ -1004,5 +1073,16 @@ mod tests {
         st.noto.tab = NotoTab::Pomodoro;
         st.cfg.nototasks.show_pomodoro = false;
         assert_eq!(st.noto.effective_tab(&st.cfg.nototasks), NotoTab::Tasks);
+    }
+
+    #[test]
+    fn project_header_progress_block_never_exceeds_half_row_width() {
+        for row_w in [200.0_f32, 320.0, 432.0, 600.0] {
+            for ratio_w in [24.0_f32, 48.0, 88.0, 160.0] {
+                let (block_w, bar_w) = project_progress_block_width(row_w, ratio_w);
+                assert!(block_w <= (row_w * 0.5).floor() + 0.01, "row_w={row_w}, ratio_w={ratio_w} => block_w={block_w} exceeded 50% width");
+                assert!(bar_w <= block_w, "bar_w={bar_w} must fit inside block_w={block_w}");
+            }
+        }
     }
 }

@@ -72,7 +72,7 @@ struct Body {
 }
 
 impl Body {
-    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32) -> Result<Body> {
+    fn new(cx: &Cx, host: &ContainerVisual, below: &ContainerVisual, area: Rect, total: f32) -> Result<Body> {
         let c = &cx.gfx.compositor;
         let k = cx.scale;
         let a = px(area, k);
@@ -88,7 +88,7 @@ impl Body {
         thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
         thumb.SetOpacity(0.0)?;
         clip.Children()?.InsertAtTop(&thumb)?;
-        host.Children()?.InsertAtTop(&clip)?;
+        host.Children()?.InsertBelow(&clip, below)?;
         Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
@@ -243,6 +243,7 @@ pub struct Page {
     overlays: ContainerVisual,
     chrome: Layer,
     popups: Vec<(String, Rect, Layer)>,
+    popup_spot_start: usize,
     size: Rect,
     body: Option<Body>,
     hover: Option<Frame>,
@@ -275,6 +276,7 @@ impl Page {
             overlays,
             chrome,
             popups: vec![],
+            popup_spot_start: 0,
             size: Rect::default(),
             body: None,
             hover: None,
@@ -325,7 +327,9 @@ impl Page {
             views::draw(&mut ui, w);
             out = ui.out;
         })?;
+        let popup_spot_start = out.spots.len();
         self.paint_popups(cx, at, &mut out)?;
+        self.popup_spot_start = popup_spot_start;
         self.out = out;
         self.parts(cx)?;
         self.sprites(cx)?;
@@ -333,7 +337,7 @@ impl Page {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
                     let was = self.body.take();
-                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    let mut b = Body::new(cx, &self.root, &self.overlays, area, total)?;
                     if swap {
                         b.scroll = 0.0;
                         fade(&b.clip, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
@@ -419,7 +423,8 @@ impl Page {
                     let anim_time = if cx.motion.panel().is_some() { time.max(Duration::from_millis(210)) } else { time };
                     fade(&l.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
                     zoom(&l.visual, Some(0.92), 1.0, anim_time)?;
-                    slide(&l.visual, h!("Offset.Y"), Some(oy + (14.0 * k).round()), oy, anim_time)?;
+                    let slide_from = if spec.origin.1 <= spec.rect.y + 1.0 { oy - (10.0 * k).round() } else { oy + (14.0 * k).round() };
+                    slide(&l.visual, h!("Offset.Y"), Some(slide_from), oy, anim_time)?;
                 }
             } else if old_rect != Some(spec.rect) {
                 let move_time = if cx.motion.reduced { Duration::ZERO } else { Duration::from_millis(160) };
@@ -699,13 +704,11 @@ impl Page {
         self.wave.is_some()
     }
 
-    /// What is at a point of the page. Later spots lie on top of earlier ones.
+    /// What is at a point of the page. Floating popup spots win over scrolled body spots,
+    /// which in turn win over base chrome spots.
     pub fn hit(&self, x: f32, y: f32) -> Option<Place> {
-        if let Some(b) = self.body.as_ref().filter(|b| b.area.contains(x, y)) {
-            let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll);
-            return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
-        }
-        self.out.spots.iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
+        let body = self.body.as_ref().map(|b| (b.area, b.scroll, b.out.spots.as_slice()));
+        resolve_page_hit(&self.out.spots, self.popup_spot_start, body, x, y)
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
@@ -1007,10 +1010,53 @@ impl Surface {
     }
 }
 
+/// Resolves pointer hit-testing strictly in Z-order:
+/// 1. Floating popup spots (`spots[popup_spot_start..]`, topmost first)
+/// 2. Scrolled body spots inside `body_area` (topmost first)
+/// 3. Base chrome spots (`spots[..popup_spot_start]`, topmost first)
+fn resolve_page_hit(spots: &[Spot], popup_spot_start: usize, body: Option<(Rect, f32, &[Spot])>, x: f32, y: f32) -> Option<Place> {
+    let split = popup_spot_start.min(spots.len());
+    if let Some(rel) = spots[split..].iter().rposition(|s| s.r.contains(x, y)) {
+        return Some(Place::Chrome(split + rel));
+    }
+    if let Some((area, scroll, b_spots)) = body.filter(|(area, _, _)| area.contains(x, y)) {
+        let (bx, by) = (x - area.x, y - area.y + scroll);
+        return b_spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
+    }
+    spots[..split].iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use smooth_core::config::Island;
+
+    #[test]
+    fn popup_spots_win_hit_testing_over_scrolled_body_spots() {
+        use crate::state::Act;
+        use crate::ui::Role;
+        let mk =
+            |r: Rect, act: Act| Spot { r, act, alt: Act::None, label: String::new(), detail: String::new(), role: Role::Button, glow: None, value: 0.0, tip: None, drag: None, take: None, pic: None };
+        let body_area = rect(20.0, 200.0, 432.0, 600.0);
+        let body_spots = [mk(rect(0.0, 0.0, 432.0, 54.0), Act::NotoTaskExpand("t1".into()))];
+
+        // Chrome header button + popup backdrop + popup row overlapping `body_area`.
+        let chrome_and_popups = [
+            mk(rect(20.0, 156.0, 120.0, 36.0), Act::NotoProjectPickerToggle),
+            mk(rect(0.0, 0.0, 472.0, 900.0), Act::NotoProjectPickerClose),
+            mk(rect(20.0, 198.0, 300.0, 180.0), Act::None),
+            mk(rect(30.0, 248.0, 280.0, 36.0), Act::NotoProjectSelect("p2".into())),
+        ];
+
+        // Clicking inside the overlapping dropdown hits the popup project row, NEVER the task row behind it.
+        assert_eq!(resolve_page_hit(&chrome_and_popups, 1, Some((body_area, 0.0, &body_spots)), 80.0, 260.0), Some(Place::Chrome(3)));
+        // Clicking outside the dropdown over the task list hits the dismiss backdrop (`Chrome(1)`), not `Body(0)`.
+        assert_eq!(resolve_page_hit(&chrome_and_popups, 1, Some((body_area, 0.0, &body_spots)), 400.0, 220.0), Some(Place::Chrome(1)));
+        // When no popup is open (`popup_spot_start == spots.len()`), clicking inside `body_area` hits `Body(0)` cleanly.
+        assert_eq!(resolve_page_hit(&chrome_and_popups[..1], 1, Some((body_area, 0.0, &body_spots)), 80.0, 220.0), Some(Place::Body(0)));
+        // Clicking the header above `body_area` hits base chrome `Chrome(0)`.
+        assert_eq!(resolve_page_hit(&chrome_and_popups[..1], 1, Some((body_area, 0.0, &body_spots)), 80.0, 170.0), Some(Place::Chrome(0)));
+    }
 
     #[test]
     fn bar_islands_follow_settings_while_panels_always_keep_chrome() {
