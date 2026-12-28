@@ -304,53 +304,72 @@ pub fn launch(id: &str, admin: bool) -> bool {
     launch_with_fallback(id, "", "", admin)
 }
 
-/// Launch an app by id, falling back to its `.lnk` shortcut file, resolved target exe, or UWP activation manager.
+/// Launch an app by id, prioritizing verified `.lnk` shortcuts, UWP activation, and real executables
+/// BEFORE `shell:AppsFolder` (because `ShellExecuteW("shell:AppsFolder\\...")` returns >32 even on failure).
 pub fn launch_with_fallback(id: &str, shortcut_file: &str, target_exe: &str, admin: bool) -> bool {
     if id.starts_with("steam:") {
         return crate::util::open(id);
     }
+    let has_file = |p: &str| !p.is_empty() && Path::new(p).is_file();
     let direct = id.contains(":\\");
-    if admin && !direct {
-        // Only a real program can be started as administrator.
-        let target =
-            if !target_exe.is_empty() { target_exe.to_string() } else { item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default() };
-        if !target.is_empty() && crate::util::run(&target, "", true) {
+    if admin {
+        if direct && has_file(id) && crate::util::run(id, "", true) {
             return true;
         }
-        if !shortcut_file.is_empty() && crate::util::run(shortcut_file, "", true) {
+        if has_file(target_exe) && crate::util::run(target_exe, "", true) {
             return true;
         }
-        return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
-    }
-    if direct {
-        if crate::util::run(id, "", admin) {
-            return true;
-        }
-    } else {
-        if !admin && id.contains('!') {
-            let activated = unsafe {
-                CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
-                    .and_then(|m| m.ActivateApplication(&HSTRING::from(id), PCWSTR::null(), AO_NONE))
-                    .is_ok()
-            };
-            if activated {
+        if !direct {
+            let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
+            if has_file(&target) && crate::util::run(&target, "", true) {
                 return true;
             }
         }
-        if crate::util::run(&format!("shell:AppsFolder\\{id}"), "", admin) {
+        if has_file(shortcut_file) && crate::util::run(shortcut_file, "", true) {
+            return true;
+        }
+        if !direct && item(id).is_ok() {
+            return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
+        }
+        return false;
+    }
+
+    // 1. Direct executable or shortcut path on disk.
+    if direct && has_file(id) && crate::util::run(id, "", false) {
+        return true;
+    }
+    // 2. Pinned `.lnk` shortcut file (preserves profile arguments, working dir, and custom targets).
+    if has_file(shortcut_file) && shortcut_file != id && crate::util::run(shortcut_file, "", false) {
+        return true;
+    }
+    // 3. Packaged UWP / MSIX apps via `IApplicationActivationManager` (returns real synchronous Result).
+    if !direct && id.contains('!') {
+        let activated = unsafe {
+            CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
+                .and_then(|m| m.ActivateApplication(&HSTRING::from(id), PCWSTR::null(), AO_NONE))
+                .is_ok()
+        };
+        if activated {
             return true;
         }
     }
-    if !shortcut_file.is_empty() && shortcut_file != id && crate::util::run(shortcut_file, "", admin) {
+    // 4. Known target executable path.
+    if has_file(target_exe) && target_exe != id && crate::util::run(target_exe, "", false) {
         return true;
     }
-    if !target_exe.is_empty() && target_exe != id && crate::util::run(target_exe, "", admin) {
-        return true;
-    }
+    // 5. Verified `AppsFolder` shell item only when `item(id)` actually resolves.
     if !direct {
-        let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
-        if !target.is_empty() && target != target_exe && crate::util::run(&target, "", admin) {
-            return true;
+        if let Ok(shell_item) = item(id) {
+            if let Ok(item2) = shell_item.cast::<IShellItem2>() {
+                let target = prop(&item2, &PKEY_Link_TargetParsingPath);
+                let args = prop(&item2, &PKEY_Link_Arguments);
+                if has_file(&target) && crate::util::run(&target, &args, false) {
+                    return true;
+                }
+            }
+            if crate::util::run(&format!("shell:AppsFolder\\{id}"), "", false) {
+                return true;
+            }
         }
     }
     false

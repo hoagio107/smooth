@@ -44,7 +44,7 @@ pub enum Grab {
 }
 
 /// Pointer travel that turns a click into a drag.
-const APP_DRAG: f32 = 10.0;
+const APP_DRAG: f32 = 16.0;
 const ISLAND_DRAG: f32 = 9.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
@@ -450,14 +450,28 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, drag, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, button: b, x: px, y: py, drag, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
-                let target = if let (Slot::Bar(Island::Apps), Some(app_id), Some((Slot::Bar(Island::Apps), Some(hit_place)))) = (slot, drag.as_deref(), hit) {
-                    self.screens[n].spot(Slot::Bar(Island::Apps), hit_place).filter(|(s, _)| s.drag.as_deref() == Some(app_id)).map(|(s, r)| (s.clone(), r))
+                let target = if let (Slot::Bar(Island::Apps), Some(app_id)) = (slot, drag.as_deref()) {
+                    // Recover app-bar clicks even if magnification shifted the icon or the pointer drifted
+                    // onto the 2px gap between icons during a fast click.
+                    match hit {
+                        Some((Slot::Bar(Island::Apps), Some(hit_place))) => {
+                            self.screens[n].spot(Slot::Bar(Island::Apps), hit_place).filter(|(s, _)| s.drag.as_deref() == Some(app_id)).map(|(s, r)| (s.clone(), r)).or_else(|| {
+                                ((x - px).hypot(y - py) <= APP_DRAG)
+                                    .then(|| self.screens[n].spot(slot, place).filter(|(s, _)| s.drag.as_deref() == Some(app_id)).map(|(s, r)| (s.clone(), r)))
+                                    .flatten()
+                            })
+                        }
+                        Some((Slot::Bar(Island::Apps), None)) if (x - px).hypot(y - py) <= APP_DRAG => {
+                            self.screens[n].spot(slot, place).filter(|(s, _)| s.drag.as_deref() == Some(app_id)).map(|(s, r)| (s.clone(), r))
+                        }
+                        _ => None,
+                    }
                 } else {
-                    self.screens[n].spot(slot, place).filter(|(s, _)| hit == Some((slot, Some(place))) && s.label == label).map(|(s, r)| (s.clone(), r))
+                    self.screens[n].spot(slot, place).filter(|(s, _)| hit == Some((slot, Some(place))) && (s.label == label || matches!(s.act, Act::NoteOpen(_)))).map(|(s, r)| (s.clone(), r))
                 };
                 let Some((spot, from)) = target else { return };
                 let at = At { monitor, slot, from, x, y };
@@ -749,6 +763,7 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
+            Field::NotoSearch => self.dirty |= topic::LISTS | topic::VIEW,
             _ => {}
         }
     }
@@ -771,9 +786,23 @@ impl App {
                     self.set_field(Some(Field::NotoTask));
                 } else {
                     self.st.noto.qa.open = false;
+                    self.st.noto.qa.editing_task_id = None;
                     self.set_field(None);
                 }
                 self.dirty |= topic::VIEW;
+                return;
+            }
+            VK_ESCAPE if self.panel() == Some(&What::NotoTasks) && self.st.noto.search_open => {
+                self.st.drafts.insert(Field::NotoSearch, TextBox::default());
+                self.st.noto.search_open = false;
+                self.set_field(None);
+                self.dirty |= topic::VIEW | topic::EDIT | topic::LISTS;
+                return;
+            }
+            VK_ESCAPE if self.panel() == Some(&What::NotoTasks) && self.st.noto.expanded_task_id.is_some() => {
+                self.st.noto.expanded_task_id = None;
+                self.set_field(None);
+                self.dirty |= topic::VIEW | topic::LISTS;
                 return;
             }
             VK_ESCAPE => {

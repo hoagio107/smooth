@@ -220,6 +220,236 @@ pub fn merge_windows_pins_all(current_pins: &mut Vec<String>, hidden_apps: &mut 
     changed
 }
 
+/// Extracts normalized lookup tokens (exe stems, base AUMIDs, path tails, and common aliases)
+/// from a Windows notification's `aumid` (`PrimaryId` in `wpndatabase.db`) and display `app_name`.
+pub fn notification_sender_tokens(aumid: &str, app_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let s = raw.trim().to_lowercase();
+        if s.len() >= 2 && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let clean_stem = |path: &str| -> Option<String> {
+        let tail = path.rsplit(['\\', '/']).next().unwrap_or(path).trim();
+        let stem = tail.strip_suffix(".exe").or_else(|| tail.strip_suffix(".EXE")).unwrap_or(tail);
+        (!stem.is_empty()).then(|| stem.to_lowercase())
+    };
+
+    let id = aumid.trim();
+    if !id.is_empty() {
+        push(id);
+        if let Some((pkg, _)) = id.split_once('!') {
+            push(pkg);
+            if let Some((base, _)) = pkg.split_once('_') {
+                push(base);
+                if let Some(last) = base.rsplit('.').next() {
+                    push(last);
+                }
+            }
+        }
+        // Known-folder GUID path e.g. `{6D809377-...}\Zalo\Zalo.exe` or full exe path.
+        if id.contains('\\') || id.contains('/') {
+            if let Some(stem) = clean_stem(id) {
+                push(&stem);
+            }
+        }
+        // Squirrel / Electron AUMID e.g. `com.squirrel.Zalo.Zalo` or `com.squirrel.Discord.Discord`.
+        if let Some(rest) = id.to_lowercase().strip_prefix("com.squirrel.") {
+            for seg in rest.split('.') {
+                push(seg);
+            }
+        }
+        // Dotted profile AUMID e.g. `Chrome.ABC123`, `MSEdge._crx_...`, `Brave.XYZ`.
+        if let Some((first, _)) = id.split_once('.') {
+            if !matches!(first.to_lowercase().as_str(), "com" | "org" | "net" | "io" | "app" | "microsoft" | "windows") {
+                push(first);
+            }
+        }
+    }
+
+    let name = app_name.trim();
+    if !name.is_empty() {
+        push(name);
+        let low = name.to_lowercase();
+        for (alias_name, exe_stem) in [
+            ("google chrome", "chrome"),
+            ("microsoft edge", "msedge"),
+            ("visual studio code", "code"),
+            ("telegram desktop", "telegram"),
+            ("microsoft teams", "ms-teams"),
+            ("microsoft teams", "teams"),
+            ("brave", "brave"),
+            ("mozilla firefox", "firefox"),
+            ("discord", "discord"),
+            ("zalo", "zalo"),
+            ("whatsapp", "whatsapp"),
+            ("slack", "slack"),
+            ("messenger", "messenger"),
+            ("nototasks", "nototasks-d2d"),
+            ("nototasks", "notoplus-tasks"),
+        ] {
+            if low == alias_name || low.contains(alias_name) {
+                push(exe_stem);
+            }
+        }
+    }
+    out
+}
+
+fn path_tail_after_guid(aumid: &str) -> Option<String> {
+    let trimmed = aumid.trim();
+    if trimmed.starts_with('{') {
+        if let Some((_, rest)) = trimmed.split_once("}\\") {
+            if !rest.is_empty() {
+                return Some(format!("\\{}", rest.to_lowercase()));
+            }
+        }
+    }
+    None
+}
+
+fn exe_stem_lower(path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_lowercase()
+}
+
+fn aumid_prefix_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (al, bl) = (a.to_lowercase(), b.to_lowercase());
+    al == bl || al.strip_prefix(&bl).is_some_and(|r| r.starts_with('.') || r.starts_with('!')) || bl.strip_prefix(&al).is_some_and(|r| r.starts_with('.') || r.starts_with('!'))
+}
+
+/// Finds the best open window for a notification given `(hwnd, owner_id, win_aumid, win_exe, owner_name)`.
+pub fn match_notification_window(aumid: &str, app_name: &str, windows: &[(isize, &str, &str, &str, &str)], active: isize) -> Option<isize> {
+    let id = aumid.trim();
+    let name = app_name.trim();
+    if id.is_empty() && name.is_empty() {
+        return None;
+    }
+    // 1. Exact case-insensitive owner or window AUMID match.
+    if !id.is_empty() {
+        let exact: Vec<isize> = windows.iter().filter(|w| w.1.eq_ignore_ascii_case(id) || w.2.eq_ignore_ascii_case(id)).map(|w| w.0).collect();
+        if let Some(h) = to_show(&exact, active) {
+            return Some(h);
+        }
+        // 2. Dotted/bang prefix match in either direction (e.g. `Chrome.Profile1` <-> `Chrome`).
+        let pref: Vec<isize> = windows.iter().filter(|w| aumid_prefix_match(id, w.1) || aumid_prefix_match(id, w.2)).map(|w| w.0).collect();
+        if let Some(h) = to_show(&pref, active) {
+            return Some(h);
+        }
+        // 3. Known-folder GUID path suffix match against window executable path.
+        if let Some(tail) = path_tail_after_guid(id) {
+            let by_path: Vec<isize> = windows.iter().filter(|w| !w.3.is_empty() && w.3.to_lowercase().ends_with(&tail)).map(|w| w.0).collect();
+            if let Some(h) = to_show(&by_path, active) {
+                return Some(h);
+            }
+        }
+    }
+    // 4. Normalized exe-stem / Squirrel / browser token match.
+    let tokens = notification_sender_tokens(id, name);
+    let by_exe: Vec<isize> = windows
+        .iter()
+        .filter(|w| {
+            if w.3.is_empty() {
+                return false;
+            }
+            let stem = exe_stem_lower(w.3);
+            !stem.is_empty() && tokens.contains(&stem)
+        })
+        .map(|w| w.0)
+        .collect();
+    if let Some(h) = to_show(&by_exe, active) {
+        return Some(h);
+    }
+    // 5. Case-insensitive display name match.
+    if !name.is_empty() {
+        let low = name.to_lowercase();
+        let by_name: Vec<isize> = windows.iter().filter(|w| !w.4.is_empty() && w.4.to_lowercase() == low).map(|w| w.0).collect();
+        if let Some(h) = to_show(&by_name, active) {
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// Finds the installed app ID matching a notification given `(app_id, app_name, target_exe)`.
+pub fn match_notification_app<'a>(aumid: &str, app_name: &str, apps: &[(&'a str, &'a str, &'a str)]) -> Option<&'a str> {
+    let id = aumid.trim();
+    let name = app_name.trim();
+    if id.is_empty() && name.is_empty() {
+        return None;
+    }
+    if !id.is_empty() {
+        if let Some(a) = apps.iter().find(|a| a.0.eq_ignore_ascii_case(id)) {
+            return Some(a.0);
+        }
+        if let Some(a) = apps.iter().filter(|a| aumid_prefix_match(id, a.0)).max_by_key(|a| a.0.len()) {
+            return Some(a.0);
+        }
+        if let Some(tail) = path_tail_after_guid(id) {
+            if let Some(a) = apps.iter().find(|a| !a.2.is_empty() && a.2.to_lowercase().ends_with(&tail)) {
+                return Some(a.0);
+            }
+        }
+    }
+    if !name.is_empty() {
+        let low = name.to_lowercase();
+        if let Some(a) = apps.iter().find(|a| !a.1.is_empty() && a.1.to_lowercase() == low) {
+            return Some(a.0);
+        }
+    }
+    let tokens = notification_sender_tokens(id, name);
+    if let Some(a) = apps.iter().find(|a| {
+        if a.2.is_empty() {
+            return false;
+        }
+        let stem = exe_stem_lower(a.2);
+        !stem.is_empty() && tokens.contains(&stem)
+    }) {
+        return Some(a.0);
+    }
+    if !name.is_empty() {
+        let low = name.to_lowercase();
+        if let Some(a) = apps.iter().find(|a| !a.1.is_empty() && (a.1.to_lowercase().contains(&low) || low.contains(&a.1.to_lowercase()))) {
+            return Some(a.0);
+        }
+    }
+    None
+}
+
+/// Finds a matching System Tray icon index given `(owner_exe, tooltip)` so notifications from
+/// tray-minimized apps (e.g. Zalo, Telegram, Discord) can wake their app cleanly.
+pub fn match_notification_tray(aumid: &str, app_name: &str, trays: &[(&str, &str)]) -> Option<usize> {
+    let tokens = notification_sender_tokens(aumid, app_name);
+    if tokens.is_empty() {
+        return None;
+    }
+    if let Some(tail) = path_tail_after_guid(aumid) {
+        if let Some(i) = trays.iter().position(|(exe, _)| !exe.is_empty() && exe.to_lowercase().ends_with(&tail)) {
+            return Some(i);
+        }
+    }
+    if let Some(i) = trays.iter().position(|(exe, _)| {
+        if exe.is_empty() {
+            return false;
+        }
+        let stem = exe_stem_lower(exe);
+        !stem.is_empty() && tokens.contains(&stem)
+    }) {
+        return Some(i);
+    }
+    let low_name = app_name.trim().to_lowercase();
+    if !low_name.is_empty() {
+        if let Some(i) = trays.iter().position(|(_, tip)| !tip.is_empty() && tip.to_lowercase().contains(&low_name)) {
+            return Some(i);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +587,41 @@ mod tests {
 
         assert!(merge_windows_pins_all(&mut custom, &mut hidden, &s(&["explorer", "old-unpinned", "newly-pinned"])));
         assert_eq!(custom, s(&["smooth-only", "explorer", "newly-pinned", "old-unpinned"]));
+    }
+
+    #[test]
+    fn notification_routing_matches_browsers_squirrel_guid_paths_uwp_and_tray_apps() {
+        let windows = [
+            (101, "Chrome", "Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Google Chrome"),
+            (102, "MSEdge", "MSEdge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "Microsoft Edge"),
+            (103, "ZaloApp", "", r"C:\Users\Admin\AppData\Local\Programs\Zalo\Zalo.exe", "Zalo"),
+            (104, "Microsoft.Teams_8wekyb3d8bbwe!Teams", "Microsoft.Teams_8wekyb3d8bbwe!Teams", r"C:\Program Files\WindowsApps\Teams\ms-teams.exe", "Microsoft Teams"),
+        ];
+        // Profile-suffixed Chrome & Edge AUMIDs resolve to their live browser windows.
+        assert_eq!(match_notification_window("Chrome.7219A0B1", "Google Chrome", &windows, 0), Some(101));
+        assert_eq!(match_notification_window("MSEdge._crx_abcd", "Microsoft Edge", &windows, 0), Some(102));
+        // Known-folder GUID path and Squirrel AUMID resolve to Zalo's live window.
+        assert_eq!(match_notification_window(r"{6D809377-6EBF-4595-8BE9-D57E484D3717}\Zalo\Zalo.exe", "Zalo", &windows, 0), Some(103));
+        assert_eq!(match_notification_window("com.squirrel.Zalo.Zalo", "", &windows, 0), Some(103));
+        // Case-insensitive UWP match & display-name-only fallback (when Windows omits AUMID).
+        assert_eq!(match_notification_window("microsoft.teams_8wekyb3d8bbwe!teams", "Microsoft Teams", &windows, 0), Some(104));
+        assert_eq!(match_notification_window("", "Google Chrome", &windows, 0), Some(101));
+        assert_eq!(match_notification_window("", "", &windows, 0), None);
+
+        // Installed app resolution for closed or tray-minimized apps.
+        let apps = [
+            ("Chrome", "Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ("Zalo.App", "Zalo", r"C:\Users\Admin\AppData\Local\Programs\Zalo\Zalo.exe"),
+            ("Telegram.TelegramDesktop", "Telegram Desktop", r"C:\Users\Admin\AppData\Roaming\Telegram Desktop\Telegram.exe"),
+        ];
+        assert_eq!(match_notification_app("Chrome.UserData.Profile1", "Google Chrome", &apps), Some("Chrome"));
+        assert_eq!(match_notification_app("com.squirrel.Zalo.Zalo", "Zalo", &apps), Some("Zalo.App"));
+        assert_eq!(match_notification_app("", "Telegram Desktop", &apps), Some("Telegram.TelegramDesktop"));
+
+        // Tray-only fallback matches by exe stem or tooltip.
+        let trays = [(r"C:\Users\Admin\AppData\Local\Discord\app-1.0\Discord.exe", "Discord"), (r"C:\Users\Admin\AppData\Local\Programs\Zalo\Zalo.exe", "Zalo PC")];
+        assert_eq!(match_notification_tray("com.squirrel.Discord.Discord", "Discord", &trays), Some(0));
+        assert_eq!(match_notification_tray(r"{6D809377-6EBF-4595-8BE9-D57E484D3717}\Zalo\Zalo.exe", "Zalo", &trays), Some(1));
+        assert_eq!(match_notification_tray("Unknown.App", "Unrelated", &trays), None);
     }
 }

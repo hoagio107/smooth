@@ -217,9 +217,63 @@ impl App {
                 self.st.noto.tab = t;
                 self.dirty |= topic::VIEW;
             }
+            Act::NotoFilter(f) => {
+                self.set_field(None);
+                self.st.noto.filter = f;
+                if f != crate::nototasks::TasksFilter::Projects {
+                    self.st.noto.project_scope = None;
+                }
+                self.dirty |= topic::VIEW | topic::LISTS;
+            }
+            Act::NotoProjectOpen(scope) => {
+                self.set_field(None);
+                self.st.noto.project_scope = scope;
+                self.st.noto.expanded_task_id = None;
+                self.dirty |= topic::VIEW | topic::LISTS;
+            }
+            Act::NotoProjectCreate => {
+                let name = self.st.draft(Field::NotoNewProject).to_string();
+                if let Some(pid) = self.st.noto.create_project_inline(&name) {
+                    self.st.drafts.insert(Field::NotoNewProject, TextBox::default());
+                    self.st.noto.project_scope = Some(crate::nototasks::ProjectScope::Project(pid));
+                    self.set_field(None);
+                    self.dirty |= topic::EDIT | topic::LISTS | topic::VIEW;
+                }
+            }
+            Act::NotoSearchToggle => {
+                self.st.noto.search_open ^= true;
+                if self.st.noto.search_open {
+                    self.set_field(Some(Field::NotoSearch));
+                } else {
+                    self.st.drafts.insert(Field::NotoSearch, TextBox::default());
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW | topic::EDIT | topic::LISTS;
+            }
+            Act::NotoSearchClear => {
+                self.st.drafts.insert(Field::NotoSearch, TextBox::default());
+                self.st.noto.search_open = false;
+                self.set_field(None);
+                self.dirty |= topic::VIEW | topic::EDIT | topic::LISTS;
+            }
+            Act::NotoOpenApp => {
+                if let Some(exe) = crate::nototasks::NotoTasksStore::find_desktop_app_exe() {
+                    self.close(false);
+                    self.act(Act::Url(exe), at);
+                } else if let Some(app_id) = self.st.apps.iter().find(|a| a.name.to_lowercase().contains("nototasks")).map(|a| a.id.clone()) {
+                    self.app(&app_id, at.monitor);
+                } else {
+                    self.say(tr("NotoTasks Desktop not found"), "");
+                }
+            }
             Act::NotoDay(d) => {
                 self.st.noto.day = d;
-                self.dirty |= topic::AGENDA | topic::LISTS;
+                if self.st.cfg.nototasks.layout == smooth_core::config::NotoLayout::Chips {
+                    self.st.noto.filter = crate::nototasks::TasksFilter::Day;
+                } else if self.st.noto.tab == crate::nototasks::NotoTab::Projects {
+                    self.st.noto.tab = crate::nototasks::NotoTab::Tasks;
+                }
+                self.dirty |= topic::AGENDA | topic::LISTS | topic::VIEW;
             }
             Act::NotoMonth => {
                 self.st.noto.month ^= true;
@@ -233,7 +287,59 @@ impl App {
                 self.st.noto.toggle_task(&id);
                 self.dirty |= topic::LISTS | topic::AGENDA;
             }
+            Act::NotoTaskExpand(id) => {
+                if self.st.noto.expanded_task_id.as_deref() == Some(id.as_str()) {
+                    self.st.noto.expanded_task_id = None;
+                    if self.st.field == Some(Field::NotoInlineSubtask) {
+                        self.set_field(None);
+                    }
+                } else {
+                    self.st.noto.expanded_task_id = Some(id);
+                    self.st.drafts.insert(Field::NotoInlineSubtask, TextBox::default());
+                }
+                self.dirty |= topic::LISTS | topic::VIEW | topic::EDIT;
+            }
+            Act::NotoTaskEdit(id) => {
+                if let Some((title, desc)) = self.st.noto.begin_edit_task(&id) {
+                    self.clear_qa_fields();
+                    self.st.drafts.insert(Field::NotoTask, TextBox::new(&title));
+                    self.st.drafts.insert(Field::NotoDesc, TextBox::new(&desc));
+                    self.set_field(Some(Field::NotoTask));
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                }
+            }
+            Act::NotoTaskReschedule(id, target) => {
+                if self.st.noto.reschedule_task(&id, target) {
+                    self.dirty |= topic::LISTS | topic::AGENDA | topic::VIEW;
+                }
+            }
+            Act::NotoMoveOverdueToday => {
+                let today = self.st.today();
+                let moved = self.st.noto.move_overdue_to_today(today);
+                if moved > 0 {
+                    self.say(tr("Moved to today"), &format!("{moved}"));
+                    self.dirty |= topic::LISTS | topic::AGENDA | topic::VIEW;
+                }
+            }
+            Act::NotoInlineSubtaskAdd(parent_id) => {
+                let text = self.st.draft(Field::NotoInlineSubtask).to_string();
+                if self.st.noto.add_inline_subtask(&parent_id, &text) {
+                    self.st.drafts.insert(Field::NotoInlineSubtask, TextBox::default());
+                    self.dirty |= topic::LISTS | topic::EDIT | topic::VIEW;
+                }
+            }
+            Act::NotoSubtaskToggle(id) => {
+                self.st.noto.toggle_task(&id);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+            Act::NotoSubtaskDelete(id) => {
+                self.st.noto.delete_task(&id);
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
             Act::NotoTaskDelete(id) => {
+                if self.st.noto.expanded_task_id.as_deref() == Some(id.as_str()) {
+                    self.st.noto.expanded_task_id = None;
+                }
                 self.st.noto.delete_task(&id);
                 self.dirty |= topic::LISTS | topic::AGENDA;
             }
@@ -277,7 +383,7 @@ impl App {
                 self.dismiss(id);
                 match note {
                     Some(notify::Note { link: Some(l), .. }) => self.act(Act::Url(l), at),
-                    Some(n) if !n.aumid.is_empty() => self.show(&self.st.sender(&n)),
+                    Some(n) if !n.aumid.is_empty() || !n.app.is_empty() => self.show_note(&n, at),
                     _ => {}
                 }
             }
@@ -501,45 +607,110 @@ impl App {
     }
 
     fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
-        self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
+        self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).filter(|h| wins::exists(*h)).collect()
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
         let w = self.windows_of(id, monitor);
-        let front = w.iter().position(|h| *h == self.st.active);
-        let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
         let Some(first) = w.first().copied() else {
             return self.launch(id.to_string(), false);
         };
+        // Always check live OS foreground & minimized state instead of stale cached `st.active` / `w.minimized`
+        // so clicking a minimized or background app NEVER mistakenly minimizes it.
+        let live_fg = wins::root_owner(wins::foreground());
+        let front = w.iter().position(|h| *h == live_fg);
+        let away = front.is_some_and(|i| wins::is_minimized(w[i]));
         match front.filter(|_| !away) {
             Some(i) if w.len() == 1 => {
                 self.close(false);
                 self.poke(id, Poke::Dip);
                 wins::minimize(w[i]);
+                self.after(Tick::Windows, 120);
             }
             Some(_) => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
                 wins::activate(*w.last().unwrap());
+                self.after(Tick::Windows, 120);
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 wins::activate(first);
+                self.after(Tick::Windows, 120);
             }
         }
     }
-    /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
-    fn show(&mut self, id: &str) {
-        // On whatever screen it is.
-        let all: Vec<isize> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd).is_some_and(|o| o == id)).map(|w| w.hwnd).collect();
-        let Some(w) = smooth_core::tasks::to_show(&all, self.st.active) else {
-            return self.launch(id.to_string(), false);
-        };
-        self.close(false);
-        self.poke(id, Poke::Hop(STEP));
-        wins::activate(w);
+    /// A click on a notification: bring the sender's live window forward, wake it from System Tray, or launch it.
+    fn show_note(&mut self, n: &notify::Note, at: At) {
+        let resolved = self.st.sender(n);
+        let live_fg = wins::root_owner(wins::foreground());
+        let active = if live_fg != 0 { live_fg } else { self.st.active };
+
+        // 1. Direct match against live open windows (owner id, AUMID, exe path/stem, display name).
+        let owners: Vec<(isize, String, String, String, String)> = self
+            .st
+            .wins
+            .iter()
+            .filter(|w| wins::exists(w.hwnd))
+            .map(|w| {
+                let owner = self.st.owner.get(&w.hwnd).cloned().unwrap_or_default();
+                let owner_name = if owner.is_empty() { String::new() } else { self.st.app_name(&owner) };
+                (w.hwnd, owner, w.aumid.clone(), w.exe.clone(), owner_name)
+            })
+            .collect();
+        let win_refs: Vec<(isize, &str, &str, &str, &str)> = owners.iter().map(|w| (w.0, w.1.as_str(), w.2.as_str(), w.3.as_str(), w.4.as_str())).collect();
+        let matched_hwnd =
+            smooth_core::tasks::match_notification_window(&resolved, &n.app, &win_refs, active).or_else(|| smooth_core::tasks::match_notification_window(&n.aumid, &n.app, &win_refs, active));
+        if let Some(h) = matched_hwnd {
+            let poke_id = self.st.owner.get(&h).cloned().unwrap_or(resolved);
+            self.close(false);
+            if !poke_id.is_empty() {
+                self.poke(&poke_id, Poke::Hop(STEP));
+            }
+            wins::activate(h);
+            self.after(Tick::Windows, 120);
+            return;
+        }
+
+        // 2. Installed app or pinned shortcut (single-instance apps like Zalo, Chrome, Telegram, Discord,
+        //    VS Code, and NotoTasks restore their hidden/tray window cleanly when activated/re-launched).
+        let has_known_target = !resolved.is_empty()
+            && (self.st.apps.iter().any(|a| a.id.eq_ignore_ascii_case(&resolved)) || self.st.shortcuts.iter().any(|s| s.id.eq_ignore_ascii_case(&resolved) || s.file.eq_ignore_ascii_case(&resolved)));
+        if has_known_target {
+            self.launch(resolved, false);
+            return;
+        }
+
+        // 3. Tray-only / non-Start-Menu app minimized to the System Tray: wake via exe or tray double-click.
+        let tray_info: Vec<(String, String)> = self
+            .st
+            .tray
+            .iter()
+            .map(|t| {
+                let exe = util::process_path(tray::owner_pid(t)).unwrap_or_default();
+                (exe, t.tip.clone())
+            })
+            .collect();
+        let tray_refs: Vec<(&str, &str)> = tray_info.iter().map(|(e, t)| (e.as_str(), t.as_str())).collect();
+        if let Some(idx) = smooth_core::tasks::match_notification_tray(&resolved, &n.app, &tray_refs).or_else(|| smooth_core::tasks::match_notification_tray(&n.aumid, &n.app, &tray_refs)) {
+            let tray_exe = tray_info[idx].0.clone();
+            if !tray_exe.is_empty() && std::path::Path::new(&tray_exe).is_file() {
+                self.launch(tray_exe, false);
+            } else {
+                self.close(false);
+                self.expect();
+                self.tray_icon(idx, at, tray::Click::Double);
+                self.after(Tick::Windows, 250);
+            }
+            return;
+        }
+
+        // 4. Last-resort launch using raw AUMID (e.g. Store/UWP package not yet indexed in `st.apps`).
+        if !resolved.is_empty() {
+            self.launch(resolved, false);
+        }
     }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
@@ -547,7 +718,8 @@ impl App {
         self.starts(&id);
         let shortcut = self.st.shortcuts.iter().find(|s| s.id.eq_ignore_ascii_case(&id) || s.file.eq_ignore_ascii_case(&id));
         let shortcut_file = shortcut.map(|s| s.file.clone()).unwrap_or_default();
-        let target_exe = self.st.app(&id).map(|a| a.target.clone()).filter(|t| !t.is_empty()).or_else(|| shortcut.map(|s| s.program.clone())).unwrap_or_default();
+        let target_exe =
+            self.st.apps.iter().find(|a| a.id.eq_ignore_ascii_case(&id)).map(|a| a.target.clone()).filter(|t| !t.is_empty()).or_else(|| shortcut.map(|s| s.program.clone())).unwrap_or_default();
         util::thread_sta("launch", move || {
             apps::launch_with_fallback(&id, &shortcut_file, &target_exe, admin);
         });
@@ -621,6 +793,15 @@ impl App {
             }
             Field::NotoProjSearch => {
                 self.noto_qa_act(crate::nototasks::QaAct::CreateProject);
+            }
+            Field::NotoSearch => {}
+            Field::NotoNewProject => {
+                self.act(Act::NotoProjectCreate, self.keyboard());
+            }
+            Field::NotoInlineSubtask => {
+                if let Some(pid) = self.st.noto.expanded_task_id.clone() {
+                    self.act(Act::NotoInlineSubtaskAdd(pid), self.keyboard());
+                }
             }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
@@ -786,13 +967,21 @@ impl App {
             QaAct::ToggleOpen => {
                 if self.st.noto.qa.open {
                     self.st.noto.qa.open = false;
+                    self.st.noto.qa.editing_task_id = None;
                     self.st.noto.qa.active_sub = QaSub::None;
                     self.set_field(None);
                 } else {
                     let day = self.st.noto.day;
+                    self.st.noto.qa.clear_all(day);
+                    self.clear_qa_fields();
                     self.st.noto.qa.open = true;
                     self.st.noto.qa.active_sub = QaSub::None;
-                    if self.st.noto.qa.date.is_none() {
+                    if let Some(pid) = self.st.noto.active_project_context(&self.st.cfg.nototasks) {
+                        self.st.noto.qa.project_id = Some(pid);
+                    }
+                    if self.st.noto.is_inbox_context(&self.st.cfg.nototasks) {
+                        self.st.noto.qa.date = None;
+                    } else {
                         self.st.noto.qa.date = Some(day);
                     }
                     self.st.noto.qa.cal_anchor = smooth_core::date::Date::new(day.y, day.m, 1);
@@ -802,6 +991,7 @@ impl App {
             }
             QaAct::Close => {
                 self.st.noto.qa.open = false;
+                self.st.noto.qa.editing_task_id = None;
                 self.st.noto.qa.active_sub = QaSub::None;
                 self.set_field(None);
                 self.dirty |= topic::VIEW;

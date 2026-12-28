@@ -8,20 +8,70 @@ use notoplus_domain::nlp_parser::{parse_natural_task_command, KnownProjectRef, P
 use notoplus_domain::recurrence::{
     compute_reminder_timestamp, delete_task_with_cascade, has_explicit_time, local_hh_mm, local_ms_to_naive_date, naive_date_to_local_midnight_ms, toggle_task_completion,
 };
-use notoplus_domain::tasks_ops::{add_subtask_in_snapshot, create_project_in_snapshot, create_tag_in_snapshot, create_task_in_snapshot, NewTaskInput};
+use notoplus_domain::tasks_ops::{
+    add_subtask_in_snapshot, create_project_in_snapshot, create_tag_in_snapshot, create_task_in_snapshot, parse_task_description_display, reschedule_task_to_date, update_task_in_snapshot,
+    NewTaskInput, TaskPatch,
+};
 use notoplus_storage::{load_desktop_prefs, load_tasks_snapshot, resolve_default_workspace, save_tasks_snapshot, update_desktop_prefs_locked, ResolvedWorkspace, WatchSignal, WorkspaceWatcher};
 use smooth_core::color::{rgb, Color};
+use smooth_core::config::{NotoLayout, NotoTasksCfg};
 use smooth_core::date::Date;
 use smooth_core::i18n::tr;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotoTab {
     #[default]
     Tasks,
+    Projects,
     Habits,
     Pomodoro,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TasksFilter {
+    #[default]
+    Day,
+    Inbox,
+    Projects,
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectScope {
+    Inbox,
+    All,
+    Project(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectOverview {
+    pub id: String,
+    pub name: String,
+    pub color: Color,
+    pub open: usize,
+    pub completed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtaskItem {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskDetail {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub date_label: Option<String>,
+    pub duration_label: Option<String>,
+    pub tags: Vec<(String, Color)>,
+    pub subtasks: Vec<SubtaskItem>,
+    pub has_reminders: bool,
+    pub has_repeat: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +166,7 @@ pub struct QaTagOption {
 #[derive(Clone, Debug)]
 pub struct QuickAddDraft {
     pub open: bool,
+    pub editing_task_id: Option<String>,
     pub active_sub: QaSub,
     pub date: Option<Date>,
     pub end_date: Option<Date>,
@@ -145,6 +196,7 @@ impl QuickAddDraft {
     pub fn new(today: Date) -> Self {
         Self {
             open: false,
+            editing_task_id: None,
             active_sub: QaSub::None,
             date: Some(today),
             end_date: None,
@@ -330,11 +382,14 @@ pub struct TaskItem {
     pub title: String,
     pub completed: bool,
     pub overdue: bool,
+    pub date_label: Option<String>,
     pub time_label: Option<String>,
     pub project_name: Option<String>,
+    pub project_color: Option<Color>,
     pub priority: Priority,
     pub has_repeat: bool,
     pub is_lunar_repeat: bool,
+    pub has_notes: bool,
     pub subtask_done: usize,
     pub subtask_total: usize,
 }
@@ -366,6 +421,10 @@ pub struct NotoTasksStore {
     pub day: Date,
     pub month: bool,
     pub tab: NotoTab,
+    pub filter: TasksFilter,
+    pub project_scope: Option<ProjectScope>,
+    pub search_open: bool,
+    pub expanded_task_id: Option<String>,
     pub show_completed: bool,
     pub qa: QuickAddDraft,
     pub focus_task_id: Option<String>,
@@ -387,6 +446,10 @@ impl NotoTasksStore {
             day: today,
             month: false,
             tab: NotoTab::Tasks,
+            filter: TasksFilter::Day,
+            project_scope: None,
+            search_open: false,
+            expanded_task_id: None,
             show_completed: false,
             qa: QuickAddDraft::new(today),
             focus_task_id: None,
@@ -396,13 +459,52 @@ impl NotoTasksStore {
         }
     }
 
+    /// Resolves the active tab respecting current `NotoTasksCfg` layout and tab toggles.
+    pub fn effective_tab(&self, cfg: &NotoTasksCfg) -> NotoTab {
+        match self.tab {
+            NotoTab::Projects if cfg.layout != NotoLayout::Tabs => NotoTab::Tasks,
+            NotoTab::Habits if !cfg.show_habits => NotoTab::Tasks,
+            NotoTab::Pomodoro if !cfg.show_pomodoro => NotoTab::Tasks,
+            t => t,
+        }
+    }
+
+    /// Returns the currently focused project ID (when drilled into a specific project) so `+` pre-selects it.
+    pub fn active_project_context(&self, cfg: &NotoTasksCfg) -> Option<String> {
+        let in_projects = match self.effective_tab(cfg) {
+            NotoTab::Projects => true,
+            NotoTab::Tasks if cfg.layout == NotoLayout::Chips => self.filter == TasksFilter::Projects,
+            _ => false,
+        };
+        if !in_projects {
+            return None;
+        }
+        match &self.project_scope {
+            Some(ProjectScope::Project(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the user is viewing Inbox (unscheduled tasks), so `+` leaves date empty by default.
+    pub fn is_inbox_context(&self, cfg: &NotoTasksCfg) -> bool {
+        match self.effective_tab(cfg) {
+            NotoTab::Projects => matches!(self.project_scope, Some(ProjectScope::Inbox)),
+            NotoTab::Tasks if cfg.layout == NotoLayout::Chips => self.filter == TasksFilter::Inbox || (self.filter == TasksFilter::Projects && matches!(self.project_scope, Some(ProjectScope::Inbox))),
+            _ => false,
+        }
+    }
+
+    fn is_isolated_account_workspace(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|ws| {
+            let norm = ws.tasks_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            norm.contains("/vaults/")
+        })
+    }
+
     pub fn load_default(today: Date) -> Self {
         let mut store = Self::empty(today);
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             let p = PathBuf::from(local_app).join("NotoTasks").join("tasks_desktop_prefs.json");
-            if let Ok(prefs) = load_desktop_prefs(&p) {
-                store.focus_sessions = prefs.focus_sessions;
-            }
             store.prefs_path = Some(p);
         }
         if let Ok(ws) = resolve_default_workspace() {
@@ -416,6 +518,13 @@ impl NotoTasksStore {
                 }
             }
             store.workspace = Some(ws);
+        }
+        if !store.is_isolated_account_workspace() {
+            if let Some(p) = &store.prefs_path {
+                if let Ok(prefs) = load_desktop_prefs(p) {
+                    store.focus_sessions = prefs.focus_sessions;
+                }
+            }
         }
         store.merge_focus_sessions_with_snapshot();
         store
@@ -441,24 +550,50 @@ impl NotoTasksStore {
     }
 
     pub fn reload(&mut self, manifest_changed: bool, link: &Link) {
+        let prev_tasks_path = self.workspace.as_ref().map(|w| w.tasks_path.clone());
         if manifest_changed || self.workspace.is_none() {
             if let Ok(ws) = resolve_default_workspace() {
+                let switched = prev_tasks_path.as_ref() != Some(&ws.tasks_path);
                 self.workspace = Some(ws);
                 self.watcher = None;
                 self.start_watcher(link);
+                if switched {
+                    self.clear_cross_account_state();
+                }
             }
         }
         let Some(ws) = &self.workspace else { return };
-        if let Ok(snap) = load_tasks_snapshot(&ws.tasks_path) {
-            self.snapshot = snap;
-            self.corrupt_guard = false;
+        match load_tasks_snapshot(&ws.tasks_path) {
+            Ok(snap) => {
+                self.snapshot = snap;
+                self.corrupt_guard = false;
+            }
+            Err(_) => {
+                self.snapshot = TasksFileSnapshot::default();
+                self.focus_sessions.clear();
+                self.corrupt_guard = true;
+                return;
+            }
         }
-        if let Some(p) = &self.prefs_path {
+        if self.is_isolated_account_workspace() {
+            self.focus_sessions.clear();
+        } else if let Some(p) = &self.prefs_path {
             if let Ok(prefs) = load_desktop_prefs(p) {
                 self.focus_sessions = prefs.focus_sessions;
             }
         }
         self.merge_focus_sessions_with_snapshot();
+    }
+
+    fn clear_cross_account_state(&mut self) {
+        self.focus_sessions.clear();
+        self.focus_task_id = None;
+        self.focus_task_title = None;
+        self.focus_started_ms = None;
+        self.project_scope = None;
+        self.qa.editing_task_id = None;
+        self.qa.project_id = None;
+        self.qa.open = false;
     }
 
     fn merge_focus_sessions_with_snapshot(&mut self) {
@@ -506,13 +641,11 @@ impl NotoTasksStore {
         self.snapshot.tasks.iter().filter(|t| !t.completed && !t.is_trashed() && !t.is_cancelled() && t.parent_id.is_none() && Self::task_date(t) == Some(target)).count()
     }
 
-    /// Returns `(overdue, active_on_day, completed_on_day)`.
-    pub fn tasks_for_day(&self, d: Date, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>, Vec<TaskItem>) {
-        let target = Self::to_naive(d);
-        let today_nd = Self::to_naive(today);
-        let viewing_today = target == today_nd;
+    fn project_lookup(&self) -> HashMap<&str, (&str, Option<Color>)> {
+        self.snapshot.projects.iter().map(|p| (p.id.as_str(), (p.name.as_str(), p.color.as_deref().and_then(Color::parse)))).collect()
+    }
 
-        let projects: HashMap<&str, &str> = self.snapshot.projects.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect();
+    fn subtask_counts(&self) -> HashMap<&str, (usize, usize)> {
         let mut subtasks: HashMap<&str, (usize, usize)> = HashMap::new();
         for t in &self.snapshot.tasks {
             if let Some(pid) = t.parent_id.as_deref() {
@@ -525,29 +658,70 @@ impl NotoTasksStore {
                 }
             }
         }
+        subtasks
+    }
 
-        let to_item = |t: &TaskRecord, overdue: bool| {
-            let ts = Self::task_timestamp(t);
-            let time_label = ts.filter(|ms| t.has_time.unwrap_or_else(|| has_explicit_time(*ms))).map(|ms| {
-                let (h, m) = local_hh_mm(ms);
-                format!("{h:02}:{m:02}")
-            });
-            let (sd, st) = subtasks.get(t.id.as_str()).copied().unwrap_or((0, 0));
-            let is_lunar = t.repeat_config.as_ref().and_then(|r| r.calendar_type.as_deref()).is_some_and(|c| c.eq_ignore_ascii_case("lunar"));
-            TaskItem {
-                id: t.id.clone(),
-                title: t.title.clone(),
-                completed: t.completed,
-                overdue,
-                time_label,
-                project_name: t.project_id.as_deref().and_then(|id| projects.get(id).copied()).map(str::to_string),
-                priority: t.priority.unwrap_or(Priority::None),
-                has_repeat: t.repeat_config.is_some(),
-                is_lunar_repeat: is_lunar,
-                subtask_done: sd,
-                subtask_total: st,
-            }
+    fn build_task_item(t: &TaskRecord, overdue: bool, include_date: bool, today_nd: NaiveDate, projects: &HashMap<&str, (&str, Option<Color>)>, subtasks: &HashMap<&str, (usize, usize)>) -> TaskItem {
+        let ts = Self::task_timestamp(t);
+        let date_label = if include_date {
+            ts.map(local_ms_to_naive_date).map(|nd| {
+                if nd == today_nd {
+                    tr("Today").to_string()
+                } else if nd == today_nd + chrono::Duration::days(1) {
+                    tr("Tomorrow").to_string()
+                } else {
+                    format!("{:02}/{:02}", nd.day(), nd.month())
+                }
+            })
+        } else {
+            None
         };
+        let time_label = ts.filter(|ms| t.has_time.unwrap_or_else(|| has_explicit_time(*ms))).map(|ms| {
+            let (h, m) = local_hh_mm(ms);
+            format!("{h:02}:{m:02}")
+        });
+        let (sd, st) = subtasks.get(t.id.as_str()).copied().unwrap_or((0, 0));
+        let is_lunar = t.repeat_config.as_ref().and_then(|r| r.calendar_type.as_deref()).is_some_and(|c| c.eq_ignore_ascii_case("lunar"));
+        let proj = t.project_id.as_deref().and_then(|id| projects.get(id).copied());
+        let has_notes = t.description.as_deref().is_some_and(|d| !parse_task_description_display(d).trim().is_empty());
+        TaskItem {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            completed: t.completed,
+            overdue,
+            date_label,
+            time_label,
+            project_name: proj.map(|(n, _)| n.to_string()),
+            project_color: proj.and_then(|(_, c)| c),
+            priority: t.priority.unwrap_or(Priority::None),
+            has_repeat: t.repeat_config.is_some(),
+            is_lunar_repeat: is_lunar,
+            has_notes,
+            subtask_done: sd,
+            subtask_total: st,
+        }
+    }
+
+    fn sort_items(list: &mut [TaskItem]) {
+        list.sort_by(|a, b| {
+            b.priority
+                .weight()
+                .cmp(&a.priority.weight())
+                .then_with(|| a.date_label.is_none().cmp(&b.date_label.is_none()))
+                .then_with(|| a.time_label.is_none().cmp(&b.time_label.is_none()))
+                .then_with(|| a.time_label.cmp(&b.time_label))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+    }
+
+    /// Returns `(overdue, active_on_day, completed_on_day)`.
+    pub fn tasks_for_day(&self, d: Date, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>, Vec<TaskItem>) {
+        let target = Self::to_naive(d);
+        let today_nd = Self::to_naive(today);
+        let viewing_today = target == today_nd;
+
+        let projects = self.project_lookup();
+        let subtasks = self.subtask_counts();
 
         let mut overdue = Vec::new();
         let mut active = Vec::new();
@@ -561,28 +735,358 @@ impl NotoTasksStore {
             if t.completed {
                 let comp_day = t.completed_at.map(local_ms_to_naive_date).or(td);
                 if comp_day == Some(target) {
-                    completed.push(to_item(t, false));
+                    completed.push(Self::build_task_item(t, false, false, today_nd, &projects, &subtasks));
                 }
             } else if viewing_today && td.is_some_and(|dt| dt < today_nd) {
-                overdue.push(to_item(t, true));
+                overdue.push(Self::build_task_item(t, true, true, today_nd, &projects, &subtasks));
             } else if td == Some(target) {
-                active.push(to_item(t, false));
+                active.push(Self::build_task_item(t, false, false, today_nd, &projects, &subtasks));
             }
         }
 
-        let cmp_task = |a: &TaskItem, b: &TaskItem| {
-            b.priority
-                .weight()
-                .cmp(&a.priority.weight())
-                .then_with(|| a.time_label.is_none().cmp(&b.time_label.is_none()))
-                .then_with(|| a.time_label.cmp(&b.time_label))
-                .then_with(|| a.title.cmp(&b.title))
-        };
-        overdue.sort_by(cmp_task);
-        active.sort_by(cmp_task);
+        Self::sort_items(&mut overdue);
+        Self::sort_items(&mut active);
         completed.sort_by(|a, b| a.title.cmp(&b.title));
 
         (overdue, active, completed)
+    }
+
+    /// Active root tasks with no scheduled or due date (matches NotoTasks Inbox semantics).
+    pub fn inbox_count(&self) -> usize {
+        self.snapshot.tasks.iter().filter(|t| !t.completed && !t.is_trashed() && !t.is_cancelled() && t.parent_id.is_none() && t.scheduled_date.is_none() && t.due_date.is_none()).count()
+    }
+
+    /// Total incomplete non-trashed root tasks across the workspace.
+    pub fn all_open_count(&self) -> usize {
+        self.snapshot.tasks.iter().filter(|t| !t.completed && !t.is_trashed() && !t.is_cancelled() && t.parent_id.is_none()).count()
+    }
+
+    pub fn project_name_and_color(&self, project_id: &str) -> Option<(String, Color)> {
+        let p = self.snapshot.projects.iter().find(|p| p.id == project_id)?;
+        let col = p.color.as_deref().and_then(Color::parse).unwrap_or(rgb(0x4772FA));
+        Some((p.name.clone(), col))
+    }
+
+    /// Active projects with open and completed root task counts.
+    pub fn project_overviews(&self) -> Vec<ProjectOverview> {
+        let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+        for t in &self.snapshot.tasks {
+            if t.is_trashed() || t.is_cancelled() || t.parent_id.is_some() {
+                continue;
+            }
+            if let Some(pid) = t.project_id.as_deref() {
+                let e = counts.entry(pid).or_insert((0, 0));
+                if t.completed {
+                    e.1 += 1;
+                } else {
+                    e.0 += 1;
+                }
+            }
+        }
+        self.active_projects()
+            .into_iter()
+            .map(|p| {
+                let (open, completed) = counts.get(p.id.as_str()).copied().unwrap_or((0, 0));
+                let color = p.color.as_deref().and_then(Color::parse).unwrap_or(rgb(0x4772FA));
+                ProjectOverview { id: p.id, name: p.name, color, open, completed }
+            })
+            .collect()
+    }
+
+    /// Returns `(active, completed)` for Inbox (unscheduled root tasks).
+    pub fn tasks_for_inbox(&self, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>) {
+        let today_nd = Self::to_naive(today);
+        let projects = self.project_lookup();
+        let subtasks = self.subtask_counts();
+        let mut active = Vec::new();
+        let mut completed = Vec::new();
+        for t in &self.snapshot.tasks {
+            if t.is_trashed() || t.is_cancelled() || t.parent_id.is_some() || t.scheduled_date.is_some() || t.due_date.is_some() {
+                continue;
+            }
+            let item = Self::build_task_item(t, false, false, today_nd, &projects, &subtasks);
+            if t.completed {
+                completed.push(item);
+            } else {
+                active.push(item);
+            }
+        }
+        Self::sort_items(&mut active);
+        completed.sort_by(|a, b| a.title.cmp(&b.title));
+        (active, completed)
+    }
+
+    /// Returns `(overdue, active, completed)` for a specific project.
+    pub fn tasks_for_project(&self, project_id: &str, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>, Vec<TaskItem>) {
+        let today_nd = Self::to_naive(today);
+        let projects = self.project_lookup();
+        let subtasks = self.subtask_counts();
+        let mut overdue = Vec::new();
+        let mut active = Vec::new();
+        let mut completed = Vec::new();
+        for t in &self.snapshot.tasks {
+            if t.is_trashed() || t.is_cancelled() || t.parent_id.is_some() || t.project_id.as_deref() != Some(project_id) {
+                continue;
+            }
+            let td = Self::task_date(t);
+            if t.completed {
+                completed.push(Self::build_task_item(t, false, true, today_nd, &projects, &subtasks));
+            } else if td.is_some_and(|dt| dt < today_nd) {
+                overdue.push(Self::build_task_item(t, true, true, today_nd, &projects, &subtasks));
+            } else {
+                active.push(Self::build_task_item(t, false, true, today_nd, &projects, &subtasks));
+            }
+        }
+        Self::sort_items(&mut overdue);
+        Self::sort_items(&mut active);
+        completed.sort_by(|a, b| a.title.cmp(&b.title));
+        (overdue, active, completed)
+    }
+
+    /// Returns `(overdue, active, completed)` across all active root tasks in the workspace.
+    pub fn tasks_for_all(&self, today: Date) -> (Vec<TaskItem>, Vec<TaskItem>, Vec<TaskItem>) {
+        let today_nd = Self::to_naive(today);
+        let projects = self.project_lookup();
+        let subtasks = self.subtask_counts();
+        let mut overdue = Vec::new();
+        let mut active = Vec::new();
+        let mut completed = Vec::new();
+        for t in &self.snapshot.tasks {
+            if t.is_trashed() || t.is_cancelled() || t.parent_id.is_some() {
+                continue;
+            }
+            let td = Self::task_date(t);
+            if t.completed {
+                completed.push(Self::build_task_item(t, false, true, today_nd, &projects, &subtasks));
+            } else if td.is_some_and(|dt| dt < today_nd) {
+                overdue.push(Self::build_task_item(t, true, true, today_nd, &projects, &subtasks));
+            } else {
+                active.push(Self::build_task_item(t, false, true, today_nd, &projects, &subtasks));
+            }
+        }
+        Self::sort_items(&mut overdue);
+        Self::sort_items(&mut active);
+        completed.sort_by(|a, b| a.title.cmp(&b.title));
+        (overdue, active, completed)
+    }
+
+    /// Live case-insensitive search across root tasks by title, description, project name, or tags.
+    pub fn search_tasks(&self, query: &str, today: Date) -> Vec<TaskItem> {
+        let q = query.trim().trim_start_matches('#').to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let today_nd = Self::to_naive(today);
+        let projects = self.project_lookup();
+        let subtasks = self.subtask_counts();
+        let mut active = Vec::new();
+        let mut completed = Vec::new();
+        for t in &self.snapshot.tasks {
+            if t.is_trashed() || t.is_cancelled() || t.parent_id.is_some() {
+                continue;
+            }
+            let proj_name = t.project_id.as_deref().and_then(|id| projects.get(id).map(|(n, _)| *n)).unwrap_or("");
+            let desc = t.description.as_deref().map(parse_task_description_display).unwrap_or_default();
+            let hit = t.title.to_lowercase().contains(&q)
+                || desc.to_lowercase().contains(&q)
+                || proj_name.to_lowercase().contains(&q)
+                || t.tags.as_ref().is_some_and(|tags| tags.iter().any(|tag| tag.to_lowercase().contains(&q)));
+            if !hit {
+                continue;
+            }
+            let overdue = !t.completed && Self::task_date(t).is_some_and(|dt| dt < today_nd);
+            let item = Self::build_task_item(t, overdue, true, today_nd, &projects, &subtasks);
+            if t.completed {
+                completed.push(item);
+            } else {
+                active.push(item);
+            }
+        }
+        Self::sort_items(&mut active);
+        completed.sort_by(|a, b| a.title.cmp(&b.title));
+        active.extend(completed);
+        active
+    }
+
+    /// Expanded inline detail data (description, tags, subtasks, schedule metadata) for a single task.
+    pub fn task_detail(&self, task_id: &str) -> Option<TaskDetail> {
+        let t = self.snapshot.tasks.iter().find(|t| t.id == task_id && !t.is_trashed() && !t.is_cancelled())?;
+        let description = t.description.as_deref().map(parse_task_description_display).unwrap_or_default().trim().to_string();
+        let ts = Self::task_timestamp(t);
+        let date_label = ts.map(|ms| {
+            let nd = local_ms_to_naive_date(ms);
+            if t.has_time.unwrap_or_else(|| has_explicit_time(ms)) {
+                let (h, m) = local_hh_mm(ms);
+                format!("{:02}/{:02}/{} · {h:02}:{m:02}", nd.day(), nd.month(), nd.year())
+            } else {
+                format!("{:02}/{:02}/{}", nd.day(), nd.month(), nd.year())
+            }
+        });
+        let duration_label = t.duration.filter(|&m| m > 0).map(|mins| {
+            if mins >= 60 {
+                let h = mins / 60;
+                let rem = mins % 60;
+                if rem == 0 {
+                    format!("{h}h")
+                } else {
+                    format!("{h}h{rem}m")
+                }
+            } else {
+                format!("{mins}m")
+            }
+        });
+        let tags = t
+            .tags
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|name| {
+                let hex = find_tag_color_hex(&self.snapshot, name).unwrap_or_else(|| deterministic_tag_hex(name));
+                (name.clone(), Color::parse(hex).unwrap_or(rgb(0x3b82f6)))
+            })
+            .collect();
+        let subtasks = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|c| c.parent_id.as_deref() == Some(task_id) && !c.is_trashed() && !c.is_cancelled())
+            .map(|c| SubtaskItem { id: c.id.clone(), title: c.title.clone(), completed: c.completed })
+            .collect();
+        Some(TaskDetail {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            description,
+            date_label,
+            duration_label,
+            tags,
+            subtasks,
+            has_reminders: t.reminders.as_ref().is_some_and(|r| !r.is_empty()),
+            has_repeat: t.repeat_config.is_some(),
+        })
+    }
+
+    pub fn reschedule_task(&mut self, task_id: &str, target: Date) -> bool {
+        let nd = Self::to_naive(target);
+        if reschedule_task_to_date(&mut self.snapshot, task_id, Some(nd), Self::now_ms()).is_ok() {
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_overdue_to_today(&mut self, today: Date) -> usize {
+        let today_nd = Self::to_naive(today);
+        let now_ms = Self::now_ms();
+        let ids: Vec<String> = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|t| !t.completed && !t.is_trashed() && !t.is_cancelled() && t.parent_id.is_none() && Self::task_date(t).is_some_and(|dt| dt < today_nd))
+            .map(|t| t.id.clone())
+            .collect();
+        let mut moved = 0;
+        for id in ids {
+            if reschedule_task_to_date(&mut self.snapshot, &id, Some(today_nd), now_ms).is_ok() {
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.save();
+        }
+        moved
+    }
+
+    pub fn add_inline_subtask(&mut self, parent_id: &str, title: &str) -> bool {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if add_subtask_in_snapshot(&mut self.snapshot, parent_id, trimmed, Self::now_ms()).is_ok() {
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn create_project_inline(&mut self, name: &str) -> Option<String> {
+        let cleaned = self.can_create_project(name)?;
+        let hex = deterministic_tag_hex(&cleaned);
+        let pid = create_project_in_snapshot(&mut self.snapshot, &cleaned, hex, Self::now_ms()).ok()?;
+        self.save();
+        Some(pid)
+    }
+
+    /// Loads an existing task into `self.qa` for full editing using the composer + 8 sub-popovers.
+    /// Returns `(title, plain_description)` for populating `Field::NotoTask` & `Field::NotoDesc`.
+    pub fn begin_edit_task(&mut self, task_id: &str) -> Option<(String, String)> {
+        let t = self.snapshot.tasks.iter().find(|t| t.id == task_id && !t.is_trashed() && !t.is_cancelled())?.clone();
+        let mut draft = QuickAddDraft::new(self.day);
+        draft.open = true;
+        draft.editing_task_id = Some(t.id.clone());
+        draft.nlp_enabled = false;
+        draft.date = t.scheduled_date.or(t.due_date).map(|ms| {
+            let nd = local_ms_to_naive_date(ms);
+            Date::new(nd.year(), nd.month() as u8, nd.day() as u8)
+        });
+        if let Some(d) = draft.date {
+            draft.cal_anchor = Date::new(d.y, d.m, 1);
+        }
+        if let (Some(s), Some(e)) = (t.scheduled_date, t.due_date) {
+            let sd = local_ms_to_naive_date(s);
+            let ed = local_ms_to_naive_date(e);
+            if ed > sd {
+                draft.multi_day = true;
+                draft.end_date = Some(Date::new(ed.year(), ed.month() as u8, ed.day() as u8));
+            }
+        }
+        let ts = Self::task_timestamp(&t);
+        if let Some(ms) = ts.filter(|ms| t.has_time.unwrap_or_else(|| has_explicit_time(*ms))) {
+            let (h, m) = local_hh_mm(ms);
+            draft.time_hhmm = Some((h as u8, m as u8));
+        }
+        draft.duration_mins = t.duration.filter(|&d| d > 0);
+        draft.priority = t.priority.unwrap_or(Priority::None);
+        if let Some(rems) = &t.reminders {
+            draft.reminder_offsets = rems.iter().filter_map(|r| r.offset_minutes).collect();
+            draft.reminder_is_alarm = rems.iter().any(|r| r.is_alarm.unwrap_or(false));
+            draft.reminder_constant = rems.iter().any(|r| r.constant.unwrap_or(false));
+        }
+        draft.tags = t.tags.clone().unwrap_or_default();
+        if let Some(rep) = &t.repeat_config {
+            draft.repeat_unit = Some(rep.repeat_unit);
+            draft.repeat_interval = rep.repeat_interval.max(1);
+            draft.repeat_weekdays_only = rep.skip_weekends.unwrap_or(false);
+            draft.repeat_lunar = rep.calendar_type.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("lunar"));
+        }
+        draft.project_id = t.project_id.clone();
+        draft.subtasks = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|c| c.parent_id.as_deref() == Some(task_id) && !c.is_trashed() && !c.is_cancelled())
+            .map(|c| QaSubtaskDraft { id: c.id.clone(), title: c.title.clone(), completed: c.completed })
+            .collect();
+        draft.show_subtasks = !draft.subtasks.is_empty();
+        self.qa = draft;
+        let desc = t.description.as_deref().map(parse_task_description_display).unwrap_or_default();
+        Some((t.title, desc))
+    }
+
+    /// Locates the installed or sibling NotoTasks Desktop binary (`nototasks-d2d.exe`, fallback `notoplus-tasks.exe`).
+    pub fn find_desktop_app_exe() -> Option<String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local).join("Programs").join("NotoTasks");
+            candidates.push(p.join("nototasks-d2d.exe"));
+            candidates.push(p.join("notoplus-tasks.exe"));
+        }
+        for root in ["E:\\NotoTasks\\target\\release", "E:\\NotoTasks\\dist\\nototasks-rust-win64", "E:\\NotoTasks\\target\\debug"] {
+            candidates.push(PathBuf::from(root).join("nototasks-d2d.exe"));
+            candidates.push(PathBuf::from(root).join("notoplus-tasks.exe"));
+        }
+        candidates.into_iter().find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
     }
 
     pub fn habits_for_day(&self, d: Date) -> Vec<HabitItem> {
@@ -837,10 +1341,60 @@ impl NotoTasksStore {
         let repeat_config = self.build_qa_repeat_config(scheduled_ms, parsed.as_ref());
         let reminders = self.build_qa_reminders(scheduled_ms, has_time, repeat_config.is_some(), parsed.as_ref());
         let desc = raw_desc.trim();
+        let desc_opt = (!desc.is_empty()).then(|| desc.to_string());
+
+        if let Some(edit_id) = self.qa.editing_task_id.clone() {
+            let patch = TaskPatch {
+                title: Some(final_title),
+                description: Some(desc_opt),
+                scheduled_date: Some(scheduled_ms),
+                due_date: Some(due_ms),
+                has_time: Some(has_time),
+                duration: Some(self.qa.duration_mins),
+                priority: Some(priority),
+                project_id: Some(project_id),
+                section_id: None,
+                tags: Some(tags),
+                repeat_config: Some(repeat_config),
+                reminders: Some(reminders),
+            };
+            if update_task_in_snapshot(&mut self.snapshot, &edit_id, patch, now_ms).is_err() {
+                return false;
+            }
+            let keep_ids: HashSet<String> = self.qa.subtasks.iter().map(|s| s.id.clone()).collect();
+            let existing_ids: Vec<String> =
+                self.snapshot.tasks.iter().filter(|c| c.parent_id.as_deref() == Some(edit_id.as_str()) && !c.is_trashed() && !c.is_cancelled()).map(|c| c.id.clone()).collect();
+            for eid in &existing_ids {
+                if !keep_ids.contains(eid) {
+                    let _ = delete_task_with_cascade(&mut self.snapshot, eid, false, now_ms);
+                }
+            }
+            for sub in &self.qa.subtasks {
+                if let Some(rec) = self.snapshot.tasks.iter_mut().find(|t| t.id == sub.id && t.parent_id.as_deref() == Some(edit_id.as_str())) {
+                    rec.title.clone_from(&sub.title);
+                    if rec.completed != sub.completed {
+                        rec.completed = sub.completed;
+                        rec.completed_at = sub.completed.then_some(now_ms);
+                    }
+                    rec.updated_at = now_ms;
+                } else if let Ok(sub_id) = add_subtask_in_snapshot(&mut self.snapshot, &edit_id, &sub.title, now_ms) {
+                    if sub.completed {
+                        if let Some(rec) = self.snapshot.tasks.iter_mut().find(|t| t.id == sub_id) {
+                            rec.completed = true;
+                            rec.completed_at = Some(now_ms);
+                        }
+                    }
+                }
+            }
+            self.qa.clear_all(self.day);
+            self.qa.open = false;
+            self.save();
+            return true;
+        }
 
         let input = NewTaskInput {
             title: final_title,
-            description: (!desc.is_empty()).then(|| desc.to_string()),
+            description: desc_opt,
             scheduled_date: scheduled_ms,
             due_date: due_ms,
             has_time,
@@ -1008,25 +1562,15 @@ impl NotoTasksStore {
                 out.push(item);
             }
         }
-        let projects: HashMap<&str, &str> = self.snapshot.projects.iter().map(|p| (p.id.as_str(), p.name.as_str())).collect();
+        let projects = self.project_lookup();
+        let subtasks = self.subtask_counts();
+        let today_nd = Self::to_naive(today);
         let mut rest: Vec<TaskItem> = self
             .snapshot
             .tasks
             .iter()
             .filter(|t| !t.completed && !t.is_trashed() && !t.is_cancelled() && t.parent_id.is_none() && !seen.contains(&t.id))
-            .map(|t| TaskItem {
-                id: t.id.clone(),
-                title: t.title.clone(),
-                completed: false,
-                overdue: false,
-                time_label: None,
-                project_name: t.project_id.as_deref().and_then(|id| projects.get(id).copied()).map(str::to_string),
-                priority: t.priority.unwrap_or(Priority::None),
-                has_repeat: t.repeat_config.is_some(),
-                is_lunar_repeat: false,
-                subtask_done: 0,
-                subtask_total: 0,
-            })
+            .map(|t| Self::build_task_item(t, false, false, today_nd, &projects, &subtasks))
             .collect();
         rest.sort_by(|a, b| b.priority.weight().cmp(&a.priority.weight()).then_with(|| a.title.cmp(&b.title)));
         out.extend(rest.into_iter().take(12usize.saturating_sub(out.len())));
@@ -1071,19 +1615,21 @@ impl NotoTasksStore {
             is_stopwatch: false,
         };
         let mut persisted_prefs = false;
-        if let Some(p) = &self.prefs_path {
-            if let Some(w) = &self.prefs_watcher {
-                w.mark_self_write();
-            }
-            let rec_clone = rec.clone();
-            if let Ok(saved) = update_desktop_prefs_locked(p, |prefs| {
-                prefs.focus_sessions.push(rec_clone);
-            }) {
+        if !self.is_isolated_account_workspace() {
+            if let Some(p) = &self.prefs_path {
                 if let Some(w) = &self.prefs_watcher {
                     w.mark_self_write();
                 }
-                self.focus_sessions = saved.focus_sessions;
-                persisted_prefs = true;
+                let rec_clone = rec.clone();
+                if let Ok(saved) = update_desktop_prefs_locked(p, |prefs| {
+                    prefs.focus_sessions.push(rec_clone);
+                }) {
+                    if let Some(w) = &self.prefs_watcher {
+                        w.mark_self_write();
+                    }
+                    self.focus_sessions = saved.focus_sessions;
+                    persisted_prefs = true;
+                }
             }
         }
         if !persisted_prefs {
@@ -1342,5 +1888,145 @@ mod tests {
         if let Some(name) = tmp.file_name().and_then(|n| n.to_str()) {
             let _ = std::fs::remove_file(tmp.with_file_name(format!("{name}.lock")));
         }
+    }
+
+    #[test]
+    fn projects_inbox_search_reschedule_inline_subtask_and_edit_work() {
+        let today = Date::new(2026, 12, 27);
+        let yesterday = Date::new(2026, 12, 26);
+        let tomorrow = Date::new(2026, 12, 28);
+        let mut st = NotoTasksStore::empty(today);
+
+        // 1. Create project inline and check overviews.
+        let pid = st.create_project_inline("Launch").expect("new project");
+        assert!(st.create_project_inline("launch").is_none(), "duplicate project name rejected");
+
+        // 2. Seed an overdue timed task in project, an inbox unscheduled task, and a completed task.
+        let y_ms = hhmm_ms(yesterday, 14, 30);
+        st.snapshot.tasks.push(TaskRecord {
+            id: "ov-1".into(),
+            title: "Ship release".into(),
+            description: Some("Check changelog and SHA256".into()),
+            scheduled_date: Some(y_ms),
+            due_date: Some(y_ms),
+            has_time: Some(true),
+            priority: Some(Priority::High),
+            project_id: Some(pid.clone()),
+            tags: Some(vec!["release".into()]),
+            ..TaskRecord::default()
+        });
+        st.snapshot.tasks.push(TaskRecord { id: "inb-1".into(), title: "Read architecture notes".into(), ..TaskRecord::default() });
+        st.snapshot.tasks.push(TaskRecord { id: "done-1".into(), title: "Verify build".into(), completed: true, project_id: Some(pid.clone()), ..TaskRecord::default() });
+
+        let overviews = st.project_overviews();
+        assert_eq!(overviews.len(), 1);
+        assert_eq!((overviews[0].open, overviews[0].completed), (1, 1));
+        assert_eq!(st.inbox_count(), 1);
+        assert_eq!(st.all_open_count(), 2);
+
+        // 3. Project drilldown, Inbox, All, and Live Search.
+        let (p_ov, p_act, p_done) = st.tasks_for_project(&pid, today);
+        assert_eq!((p_ov.len(), p_act.len(), p_done.len()), (1, 0, 1));
+        assert!(p_ov[0].has_notes);
+        let (inb_act, inb_done) = st.tasks_for_inbox(today);
+        assert_eq!((inb_act.len(), inb_done.len()), (1, 1), "both active and completed unscheduled tasks match canonical Inbox semantics");
+        assert_eq!(inb_act[0].id, "inb-1");
+        assert_eq!(inb_done[0].id, "done-1");
+
+        assert_eq!(st.search_tasks("changelog", today).len(), 1);
+        assert_eq!(st.search_tasks("#RELEASE", today).len(), 1);
+        assert_eq!(st.search_tasks("Launch", today).len(), 2);
+        assert!(st.search_tasks("   ", today).is_empty());
+
+        // 4. Active project / Inbox context in both Tabs and Chips layouts.
+        let mut cfg = NotoTasksCfg::default();
+        st.tab = NotoTab::Projects;
+        st.project_scope = Some(ProjectScope::Project(pid.clone()));
+        assert_eq!(st.active_project_context(&cfg).as_deref(), Some(pid.as_str()));
+        assert!(!st.is_inbox_context(&cfg));
+
+        cfg.layout = NotoLayout::Chips;
+        st.filter = TasksFilter::Inbox;
+        assert!(st.is_inbox_context(&cfg));
+        st.filter = TasksFilter::Projects;
+        assert_eq!(st.active_project_context(&cfg).as_deref(), Some(pid.as_str()));
+
+        // 5. Move overdue to today preserves explicit 14:30 time-of-day.
+        assert_eq!(st.move_overdue_to_today(today), 1);
+        let moved = st.snapshot.tasks.iter().find(|t| t.id == "ov-1").unwrap();
+        assert_eq!(local_ms_to_naive_date(moved.scheduled_date.unwrap()), NotoTasksStore::to_naive(today));
+        assert_eq!(local_hh_mm(moved.scheduled_date.unwrap()), (14, 30));
+
+        // 6. Reschedule single task to tomorrow.
+        assert!(st.reschedule_task("ov-1", tomorrow));
+        let rescheduled = st.snapshot.tasks.iter().find(|t| t.id == "ov-1").unwrap();
+        assert_eq!(local_ms_to_naive_date(rescheduled.scheduled_date.unwrap()), NotoTasksStore::to_naive(tomorrow));
+        assert_eq!(local_hh_mm(rescheduled.scheduled_date.unwrap()), (14, 30));
+
+        // 7. Inline subtask add + TaskDetail projection.
+        assert!(st.add_inline_subtask("ov-1", "Upload NSIS setup"));
+        assert!(!st.add_inline_subtask("ov-1", "   "));
+        let detail = st.task_detail("ov-1").expect("task detail");
+        assert_eq!(detail.description, "Check changelog and SHA256");
+        assert_eq!(detail.subtasks.len(), 1);
+        assert_eq!(detail.subtasks[0].title, "Upload NSIS setup");
+
+        // 8. Full Edit via composer updates task in-place without duplicating it and syncs subtasks.
+        let (ed_title, ed_desc) = st.begin_edit_task("ov-1").expect("begin edit");
+        assert_eq!(ed_title, "Ship release");
+        assert_eq!(ed_desc, "Check changelog and SHA256");
+        assert_eq!(st.qa.editing_task_id.as_deref(), Some("ov-1"));
+        assert_eq!(st.qa.subtasks.len(), 1);
+        st.qa.subtasks[0].completed = true;
+        st.qa.subtasks.push(QaSubtaskDraft { id: "new-sub".into(), title: "Announce release".into(), completed: false });
+        st.qa.priority = Priority::Urgent;
+        assert!(st.submit_qa("Ship v2.0 release", "Updated notes"));
+
+        let root_count = st.snapshot.tasks.iter().filter(|t| t.parent_id.is_none()).count();
+        assert_eq!(root_count, 3, "editing in-place must never duplicate root tasks");
+        let updated = st.snapshot.tasks.iter().find(|t| t.id == "ov-1").unwrap();
+        assert_eq!(updated.title, "Ship v2.0 release");
+        assert_eq!(updated.description.as_deref(), Some("Updated notes"));
+        assert_eq!(updated.priority, Some(Priority::Urgent));
+        let updated_detail = st.task_detail("ov-1").unwrap();
+        assert_eq!(updated_detail.subtasks.len(), 2);
+        assert!(updated_detail.subtasks.iter().any(|s| s.title == "Upload NSIS setup" && s.completed));
+        assert!(updated_detail.subtasks.iter().any(|s| s.title == "Announce release" && !s.completed));
+    }
+
+    #[test]
+    fn isolated_account_workspace_does_not_leak_focus_sessions_into_global_prefs() {
+        let today = Date::new(2026, 12, 28);
+        let tmp_dir = std::env::temp_dir().join(format!("smooth-iso-test-{}", uuid::Uuid::new_v4()));
+        let vault_dir = tmp_dir.join("vaults").join("pcloud_42");
+        let tasks_path = vault_dir.join("task").join("tasks.json");
+        let prefs_path = tmp_dir.join("tasks_desktop_prefs.json");
+        std::fs::create_dir_all(tasks_path.parent().unwrap()).unwrap();
+
+        let mut st = NotoTasksStore::empty(today);
+        st.prefs_path = Some(prefs_path.clone());
+        st.workspace = Some(ResolvedWorkspace {
+            base_local_data_dir: tmp_dir.clone(),
+            manifest_path: tmp_dir.join("active_workspace.json"),
+            tasks_path: tasks_path.clone(),
+            config_path: tmp_dir.join("widget_config.json"),
+            manifest_theme: None,
+            manifest_locale: None,
+        });
+        st.snapshot.tasks.push(TaskRecord { id: "t-a".into(), title: "Alice Secret".into(), ..TaskRecord::default() });
+        st.select_focus_task(Some("t-a".into()));
+
+        let rec = st.record_focus_session(25 * 60).expect("recorded");
+        assert!(!prefs_path.exists(), "Isolated account focus session must NOT leak into global prefs");
+        let disk_snap = load_tasks_snapshot(&tasks_path).expect("saved to isolated tasks.json");
+        assert_eq!(disk_snap.focus_sessions.len(), 1);
+        assert_eq!(disk_snap.focus_sessions[0].id, rec.id);
+
+        st.clear_cross_account_state();
+        assert!(st.focus_sessions.is_empty());
+        assert!(st.focus_task_id.is_none());
+        assert!(st.project_scope.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

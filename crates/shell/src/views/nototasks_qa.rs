@@ -372,8 +372,8 @@ fn sub_popover_surface(c: smooth_core::color::Palette) -> Color {
     }
 }
 
-/// Shared borderless text input used consistently for Title, Description, and Subtask fields in Quick Add.
-fn draw_borderless_field(ui: &mut Ui, r: Rect, field: Field, placeholder: &str, size: f32) {
+/// Shared borderless text input used consistently across Quick Add, Inline Subtasks, and Quick Create.
+pub(super) fn draw_borderless_field(ui: &mut Ui, r: Rect, field: Field, placeholder: &str, size: f32) {
     let spot = ui.spot(r, placeholder, 8.0, Act::Field(field));
     spot.role = Role::Field;
     spot.glow = None;
@@ -395,10 +395,11 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
 
     // 1. Borderless prominent Title Input.
     let title_r = r.cut_top(32.0);
-    let title_spot = ui.spot(title_r, tr("Add new task..."), 8.0, Act::Field(Field::NotoTask));
+    let title_ph = if ui.st.noto.qa.editing_task_id.is_some() { tr("Edit task...") } else { tr("Add new task...") };
+    let title_spot = ui.spot(title_r, title_ph, 8.0, Act::Field(Field::NotoTask));
     title_spot.role = Role::Field;
     title_spot.glow = None;
-    ui.edit(title_r.inset(2.0, 0.0), Field::NotoTask, tr("Add new task..."), 15.0);
+    ui.edit(title_r.inset(2.0, 0.0), Field::NotoTask, title_ph, 15.0);
     r.cut_top(4.0);
 
     // 1b. Inline #tag / @project autocomplete hints.
@@ -511,8 +512,9 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
     let mut foot = r.cut_top(36.0);
     let can_submit = !ui.st.draft(Field::NotoTask).trim().is_empty();
 
-    // Right: [✓ Add]
-    let add_lbl = tr("Add");
+    // Right: [✓ Add] or [✓ Save]
+    let editing = ui.st.noto.qa.editing_task_id.is_some();
+    let add_lbl = if editing { tr("Save") } else { tr("Add") };
     let add_w = ui.p.measure(add_lbl, 13.0, 600).ceil() + 48.0;
     let add_r = foot.cut_right(add_w);
     let add_bg = if can_submit { c.accent } else { c.accent.alpha(0.45) };
@@ -532,12 +534,16 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
     ui.spot(cancel_r, tr("Cancel"), 9.0, Act::NotoQa(QaAct::Close)).tip = Some(tr("Cancel").into());
     foot.cut_right(6.0);
 
-    // Clear all (icon-only danger trash button)
-    let clear_r = foot.cut_right(36.0);
-    ui.p.fill(clear_r, 9.0, c.track);
-    ui.p.icon(g::DELETE, clear_r, 15.0, c.bad);
-    ui.spot(clear_r, tr("Clear all"), 9.0, Act::NotoQa(QaAct::ClearAll)).tip = Some(tr("Clear all").into());
-    foot.cut_right(8.0);
+    // Clear all (only when creating a new task so editing never wipes an existing task by accident)
+    if !editing {
+        let clear_r = foot.cut_right(36.0);
+        ui.p.fill(clear_r, 9.0, c.track);
+        ui.p.icon(g::DELETE, clear_r, 15.0, c.bad);
+        ui.spot(clear_r, tr("Clear all"), 9.0, Act::NotoQa(QaAct::ClearAll)).tip = Some(tr("Clear all").into());
+        foot.cut_right(8.0);
+    } else {
+        foot.cut_right(2.0);
+    }
 
     // Left (flex-1): Project selector pill
     anchors.project = (foot.x, foot.y);

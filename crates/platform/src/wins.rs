@@ -172,25 +172,74 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
+pub fn is_minimized(h: isize) -> bool {
+    unsafe { IsIconic(hwnd(h)).as_bool() }
+}
 pub fn activate(h: isize) {
+    if !exists(h) {
+        return;
+    }
     unsafe {
         let w = hwnd(h);
-        // Windows refuses this for programs that run as administrator, but lets us switch to them,
-        // which brings them back as well.
-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
-            crate::util::earn_foreground();
-            SwitchToThisWindow(w, true);
+        if IsIconic(w).as_bool() {
+            // Restore synchronously for responsive windows so `SetForegroundWindow` does not race
+            // ahead of an async un-minimize. Fall back cleanly for hung or elevated (admin) windows.
+            if !hung(w.0 as isize) {
+                let _ = ShowWindow(w, SW_RESTORE);
+            } else {
+                let _ = ShowWindowAsync(w, SW_RESTORE);
+            }
+            if IsIconic(w).as_bool() {
+                let _ = PostMessageW(Some(w), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                crate::util::earn_foreground();
+                SwitchToThisWindow(w, true);
+            }
         }
     }
     front(h);
 }
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {
-    crate::util::earn_foreground();
+    if !exists(h) {
+        return;
+    }
     unsafe {
-        // Bring its open dialog, if there is one.
-        let target = GetLastActivePopup(hwnd(h));
-        if !SetForegroundWindow(target).as_bool() {
+        let w = hwnd(h);
+        // Bring its open dialog, if there is one and it is visible.
+        let popup = GetLastActivePopup(w);
+        let target = if !popup.is_invalid() && IsWindowVisible(popup).as_bool() { popup } else { w };
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if GetForegroundWindow() == target {
+            return;
+        }
+
+        // Smooth's bar is `WS_EX_NOACTIVATE`, so Windows' foreground lock can refuse a bare
+        // `SetForegroundWindow`. Attach briefly to the current foreground thread to transfer focus cleanly.
+        let fg = GetForegroundWindow();
+        let my_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let target_tid = GetWindowThreadProcessId(target, None);
+        let attached_fg = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0 && target_tid != my_tid && target_tid != fg_tid && AttachThreadInput(my_tid, target_tid, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached_target {
+            let _ = AttachThreadInput(my_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(my_tid, fg_tid, false);
+        }
+        if GetForegroundWindow() == target {
+            return;
+        }
+
+        // Final fallback (e.g. foreground belongs to an elevated process): earn foreground and switch.
+        crate::util::earn_foreground();
+        let _ = SetForegroundWindow(target);
+        if GetForegroundWindow() != target {
             SwitchToThisWindow(target, true);
         }
     }

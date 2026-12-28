@@ -70,7 +70,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if h.media && st.track.is_some() {
         y += 116.0 + 10.0;
     }
-    let show_timer = h.timer && !split_has(st, PanelKind::NotoTasks);
+    let show_timer = h.timer && !(split_has(st, PanelKind::NotoTasks) && st.cfg.nototasks.show_pomodoro);
     if show_timer {
         y += 52.0 + 10.0;
     }
@@ -113,7 +113,7 @@ pub fn draw(ui: &mut Ui) {
         media(ui, a.cut_top(116.0));
         a.cut_top(10.0);
     }
-    if h.timer && !split_has(st, smooth_core::config::PanelKind::NotoTasks) {
+    if h.timer && !(split_has(st, smooth_core::config::PanelKind::NotoTasks) && st.cfg.nototasks.show_pomodoro) {
         timer(ui, a.cut_top(52.0));
         a.cut_top(10.0);
     }

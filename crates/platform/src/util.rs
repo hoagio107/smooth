@@ -243,10 +243,13 @@ pub fn reveal(path: &str) {
     run("explorer.exe", &format!("/select,\"{path}\""), false);
 }
 
-/// Ask Windows for the right to bring a window forward. It is granted to whoever sent the last input.
+/// Ask Windows for the right to bring a window forward.
+/// Sending a lone extended `VK_MENU` key-up satisfies Windows 11's foreground input check
+/// without dispatching a `WM_SYSKEYDOWN` that could activate a target app's menu bar.
 pub fn earn_foreground() {
     unsafe {
-        SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+        let up = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, ..Default::default() } } };
+        SendInput(&[up], size_of::<INPUT>() as i32);
     }
 }
 

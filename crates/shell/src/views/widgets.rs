@@ -228,7 +228,11 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
 }
 
 fn optimize_footer_height(st: &State) -> f32 {
-    if st.cfg.optimize.show_in_stats { 52.0 } else { 0.0 }
+    if st.cfg.optimize.show_in_stats {
+        52.0
+    } else {
+        0.0
+    }
 }
 
 fn draw_optimize_footer(ui: &mut Ui, a: &mut Rect) {

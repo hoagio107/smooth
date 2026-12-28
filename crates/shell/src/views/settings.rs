@@ -23,6 +23,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
         Page::Home => (g::HOME, tr("Home panel")),
+        Page::NotoTasks => (g::TODO, "NotoTasks"),
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
@@ -466,6 +467,40 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
             l.section(tr("Focus"));
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
+        }
+        Page::NotoTasks => {
+            l.section(tr("Layout"));
+            l.pick(
+                tr("Projects view mode"),
+                tr("Choose between a dedicated Projects tab or filter chips inside Tasks"),
+                picks!(cfg.nototasks.layout, nototasks.layout; tr("4 tabs (Projects tab)") => NotoLayout::Tabs, tr("3 tabs + filter chips") => NotoLayout::Chips),
+            );
+            l.toggle(tr("Show lunar calendar"), tr("Display the solar and Vietnamese lunar calendar strip at the top"), cfg.nototasks.show_calendar, |c| c.nototasks.show_calendar ^= true);
+            l.toggle(tr("Show Habits tab"), tr("Check in daily habits and track streaks inside the popover"), cfg.nototasks.show_habits, |c| c.nototasks.show_habits ^= true);
+            l.toggle(tr("Show Pomodoro tab"), tr("Focus timer with task attachment synced to NotoTasks"), cfg.nototasks.show_pomodoro, |c| c.nototasks.show_pomodoro ^= true);
+            l.section(tr("Tasks and actions"));
+            l.toggle(tr("Quick search"), tr("Search tasks by title, description, project or tag inside the popover"), cfg.nototasks.show_search, |c| c.nototasks.show_search ^= true);
+            l.toggle(tr("Inline task details"), tr("Click a task title to expand notes, subtasks and edit; checkbox completes"), cfg.nototasks.inline_detail, |c| c.nototasks.inline_detail ^= true);
+            l.toggle(tr("Quick reschedule buttons"), tr("Show Move to today for overdue items and quick postpone actions"), cfg.nototasks.show_reschedule, |c| c.nototasks.show_reschedule ^= true);
+            l.toggle(tr("Open desktop app button"), tr("Add a shortcut in the popover header to launch NotoTasks Desktop"), cfg.nototasks.show_open_app, |c| c.nototasks.show_open_app ^= true);
+            l.toggle(tr("Expand completed by default"), tr("Keep the completed tasks group open when starting Smooth"), cfg.nototasks.show_completed_default, |c| {
+                c.nototasks.show_completed_default ^= true
+            });
+            l.section(tr("Panels and focus"));
+            l.pick(
+                tr("Date and clock opens"),
+                "",
+                picks!(cfg.home.clock_panel, home.clock_panel; tr("Home") => PanelKind::Home, "NotoTasks" => PanelKind::NotoTasks, tr("Notifications") => PanelKind::Notifications, tr("Calendar") => PanelKind::Calendar),
+            );
+            l.pick(
+                tr("Pill opens"),
+                "",
+                picks!(cfg.home.pill_panel, home.pill_panel; tr("Home") => PanelKind::Home, "NotoTasks" => PanelKind::NotoTasks, tr("Notifications") => PanelKind::Notifications, tr("Calendar") => PanelKind::Calendar),
+            );
+            if cfg.nototasks.show_pomodoro {
+                l.pick(tr("Focus length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
+            }
+            l.button("NotoTasks Desktop", tr("Launch the full desktop app for Kanban, Matrix, Gantt and Statistics"), tr("Open app"), Act::NotoOpenApp);
         }
         Page::Search => {
             l.section(tr("Search"));

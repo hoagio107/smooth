@@ -80,6 +80,7 @@ pub enum Page {
     Look,
     Bar,
     Home,
+    NotoTasks,
     Search,
     Alerts,
     Keys,
@@ -89,7 +90,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::NotoTasks, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,6 +110,9 @@ pub enum Field {
     NotoSubtask,
     NotoTagSearch,
     NotoProjSearch,
+    NotoSearch,
+    NotoNewProject,
+    NotoInlineSubtask,
     Agenda,
     Timer,
     WifiPassword,
@@ -193,10 +197,23 @@ pub enum Act {
     TodoDone(usize),
     TodoDelete(usize),
     NotoTab(crate::nototasks::NotoTab),
+    NotoFilter(crate::nototasks::TasksFilter),
+    NotoProjectOpen(Option<crate::nototasks::ProjectScope>),
+    NotoProjectCreate,
+    NotoSearchToggle,
+    NotoSearchClear,
+    NotoOpenApp,
     NotoDay(Date),
     NotoMonth,
     NotoToggleCompleted,
     NotoTaskToggle(String),
+    NotoTaskExpand(String),
+    NotoTaskEdit(String),
+    NotoTaskReschedule(String, Date),
+    NotoMoveOverdueToday,
+    NotoInlineSubtaskAdd(String),
+    NotoSubtaskToggle(String),
+    NotoSubtaskDelete(String),
     NotoTaskDelete(String),
     NotoHabitToggle(String),
     NotoHabitInc(String, i32),
@@ -461,6 +478,7 @@ impl State {
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
+        let show_completed_default = cfg.nototasks.show_completed_default;
         State {
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
@@ -512,7 +530,11 @@ impl State {
             events: vec![],
             own: vec![],
             todos: vec![],
-            noto: crate::nototasks::NotoTasksStore::empty(Date::of(now)),
+            noto: {
+                let mut n = crate::nototasks::NotoTasksStore::empty(Date::of(now));
+                n.show_completed = show_completed_default;
+                n
+            },
             stash: Default::default(),
             screen: Default::default(),
             accounts: vec![],
@@ -577,12 +599,18 @@ impl State {
             }
         }
     }
-    /// The app behind a notification. Some programs send theirs under a name of their own.
+    /// The app behind a notification. Handles case differences, known-folder GUID paths,
+    /// Squirrel/Electron AUMIDs, browser profile IDs, and display-name aliases.
     pub fn sender(&self, n: &os::notify::Note) -> String {
-        let (id, name) = (&n.aumid, &n.app);
-        let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
-        let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
+        let apps: Vec<(&str, &str, &str)> = self.apps.iter().map(|a| (a.id.as_str(), a.name.as_str(), a.target.as_str())).collect();
+        if let Some(matched) = smooth_core::tasks::match_notification_app(&n.aumid, &n.app, &apps) {
+            return matched.to_string();
+        }
+        let shortcuts: Vec<(&str, &str, &str)> = self.shortcuts.iter().map(|s| (s.id.as_str(), "", s.program.as_str())).collect();
+        if let Some(matched) = smooth_core::tasks::match_notification_app(&n.aumid, &n.app, &shortcuts) {
+            return matched.to_string();
+        }
+        n.aumid.clone()
     }
     pub fn app_name(&self, id: &str) -> String {
         if let Some(a) = self.app(id) {

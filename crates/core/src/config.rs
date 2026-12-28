@@ -29,6 +29,12 @@ choice!(
     PanelHeight { Auto, Half, Tall, Full }
 );
 choice!(
+    /// How Projects & task filters are laid out inside the NotoTasks popover:
+    /// `Tabs` = 4 tabs (`Tasks | Projects | Habits | Pomodoro`),
+    /// `Chips` = 3 tabs (`Tasks | Habits | Pomodoro`) + quick filter chips (`Day | Inbox | Projects | All`).
+    NotoLayout { Tabs, Chips }
+);
+choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
     AppsOn { Everywhere, MainAndOwn, Own }
@@ -136,6 +142,7 @@ pub struct Config {
     pub look: Look,
     pub bar: Bar,
     pub home: Home,
+    pub nototasks: NotoTasksCfg,
     pub weather: WeatherCfg,
     pub search: SearchCfg,
     pub alerts: Alerts,
@@ -339,6 +346,45 @@ pub struct Home {
     pub notifications: bool,
     pub calendar: bool,
     pub focus_minutes: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotoTasksCfg {
+    /// Layout style for Projects & task views inside the NotoTasks popover.
+    pub layout: NotoLayout,
+    /// Show the solar + Vietnamese lunar calendar strip at the top of the popover.
+    pub show_calendar: bool,
+    /// Show the Habits tab inside the NotoTasks popover.
+    pub show_habits: bool,
+    /// Show the Pomodoro focus tab inside the NotoTasks popover.
+    pub show_pomodoro: bool,
+    /// Show the quick search toggle & live filter bar in the popover header.
+    pub show_search: bool,
+    /// Show quick "Open NotoTasks" desktop launcher icon in the popover header.
+    pub show_open_app: bool,
+    /// Show "Move to today" for overdue tasks and quick postpone buttons on task rows.
+    pub show_reschedule: bool,
+    /// Clicking a task title expands inline notes, subtasks and edit controls (checkbox always completes).
+    pub inline_detail: bool,
+    /// Expand the Completed section automatically by default.
+    pub show_completed_default: bool,
+}
+
+impl Default for NotoTasksCfg {
+    fn default() -> Self {
+        Self {
+            layout: NotoLayout::Tabs,
+            show_calendar: true,
+            show_habits: true,
+            show_pomodoro: true,
+            show_search: true,
+            show_open_app: true,
+            show_reschedule: true,
+            inline_detail: true,
+            show_completed_default: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -550,6 +596,7 @@ impl Config {
             look: section(&t, "look"),
             bar: section(&t, "bar"),
             home: section(&t, "home"),
+            nototasks: section(&t, "nototasks"),
             weather: section(&t, "weather"),
             search: section(&t, "search"),
             alerts: section(&t, "alerts"),
@@ -602,6 +649,19 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert!(saved.bar.middle_click_closes);
         assert!(!saved.bar.magnify);
+    }
+
+    #[test]
+    fn nototasks_config_round_trips_and_preserves_defaults() {
+        let mut c = Config::parse("[nototasks]\nlayout = \"chips\"\nshow_calendar = false");
+        assert_eq!(c.nototasks.layout, NotoLayout::Chips);
+        assert!(!c.nototasks.show_calendar);
+        assert!(c.nototasks.show_search);
+        assert!(c.nototasks.inline_detail);
+        c.nototasks.show_reschedule = false;
+        c.nototasks.show_completed_default = true;
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(saved.nototasks, c.nototasks);
     }
 
     #[test]

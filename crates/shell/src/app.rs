@@ -249,6 +249,7 @@ impl App {
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
         st.noto = crate::nototasks::NotoTasksStore::load_default(st.today());
+        st.noto.show_completed = st.cfg.nototasks.show_completed_default;
         st.noto.start_watcher(&link);
         st.own = store::load(&file("events.json"));
         st.stash = store::load(&file("stash.json"));
