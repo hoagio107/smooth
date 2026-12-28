@@ -29,6 +29,17 @@ pub struct Cx<'a> {
 }
 
 const TILE: f32 = 480.0;
+/// Where strip `i` begins and how high it is. It ends on a whole pixel, or two strips would share one,
+/// and what is translucent would show a line there.
+fn strip(i: i32, total: f32, k: f32) -> (f32, f32) {
+    let tile = tile(k);
+    let y = i as f32 * tile;
+    // A hair less than whole pixels, as layers round up.
+    (y, (tile - 0.01 / k).min(total - y).max(1.0))
+}
+fn tile(k: f32) -> f32 {
+    (TILE * k).round() / k
+}
 /// How much an icon grows right under the pointer.
 const GROWTH: f32 = 1.4;
 
@@ -82,9 +93,10 @@ impl Body {
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
-        let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
-        let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
-        let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
+        let tile = tile(k);
+        let last = ((self.total / tile).ceil() as i32 - 1).max(0);
+        let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let to = (((self.scroll + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let kids = self.scroller.Children()?;
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
@@ -97,8 +109,7 @@ impl Body {
             if self.strips.contains_key(&i) && !again {
                 continue;
             }
-            let y = i as f32 * TILE;
-            let h = TILE.min(self.total - y).max(1.0);
+            let (y, h) = strip(i, self.total, k);
             let fresh = !self.strips.contains_key(&i);
             if fresh {
                 self.strips.insert(i, cx.gfx.layer()?);
@@ -1003,7 +1014,7 @@ mod tests {
 
     #[test]
     fn bar_islands_follow_settings_while_panels_always_keep_chrome() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         for island in Island::ALL {
             assert_eq!(glass_chrome(&st, &What::Island(*island)), (true, true));
@@ -1016,5 +1027,20 @@ mod tests {
         assert_eq!(glass_chrome(&st, &What::Home), (true, true));
         assert_eq!(glass_chrome(&st, &What::Start), (true, true));
         assert_eq!(glass_chrome(&st, &What::Switcher), (true, true));
+    }
+
+    #[test]
+    fn strips_meet_without_sharing_a_pixel() {
+        for screen in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for size in [0.88, 1.0, 1.14, 1.3] {
+                let k: f32 = screen * size;
+                for i in 0..20 {
+                    let (y, h) = strip(i, 1e5, k);
+                    let next = strip(i + 1, 1e5, k).0;
+                    assert_eq!((y * k).round() + (h * k).ceil(), (next * k).round(), "strip {i} at {k}");
+                    assert!(((y * k) - (y * k).round()).abs() < 0.01);
+                }
+            }
+        }
     }
 }

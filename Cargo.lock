@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "notoplus-domain"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "notoplus-storage"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "log",
@@ -569,7 +569,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smooth-compose"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -590,11 +590,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "smooth-platform"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "smooth-core",
  "windows",
@@ -604,14 +604,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "notoplus-domain",

@@ -1,10 +1,10 @@
 ; Smooth Shell NSIS Installer Script
-; Build via: makensis /DVERSION=0.5.0 installer\smooth.nsi
+; Build via: makensis /DVERSION=0.6.0 installer\smooth.nsi
 
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.5.0"
+  !define VERSION "0.6.0"
 !endif
 
 !define APP_NAME "Smooth"

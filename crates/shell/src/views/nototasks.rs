@@ -957,7 +957,7 @@ mod tests {
 
     #[test]
     fn nototasks_popover_fills_nearly_full_viewport_height() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
 
@@ -983,7 +983,7 @@ mod tests {
 
     #[test]
     fn nototasks_layout_modes_and_tab_visibility_resolve_cleanly() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         assert_eq!(st.cfg.nototasks.layout, NotoLayout::Tabs);
 
