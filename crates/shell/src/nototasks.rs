@@ -3,7 +3,7 @@ use crate::jobs::{Link, Msg};
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, TimeZone};
 use notoplus_domain::filters::{active_projects, find_tag_color_hex};
 use notoplus_domain::habits_ops::{increment_habit_log_in_snapshot, list_habits_for_date, toggle_habit_checkin_in_snapshot};
-use notoplus_domain::models::{FocusSessionRecord, HabitGoalType, Priority, ProjectRecord, ReminderMode, ReminderRecord, RepeatConfig, RepeatUnit, TaskRecord, TasksFileSnapshot};
+use notoplus_domain::models::{AttachmentRecord, FocusSessionRecord, HabitGoalType, Priority, ProjectRecord, ReminderMode, ReminderRecord, RepeatConfig, RepeatUnit, TaskRecord, TasksFileSnapshot};
 use notoplus_domain::nlp_parser::{parse_natural_task_command, KnownProjectRef, ParsedNaturalTask};
 use notoplus_domain::recurrence::{
     compute_reminder_timestamp, delete_task_with_cascade, has_explicit_time, local_hh_mm, local_ms_to_naive_date, naive_date_to_local_midnight_ms, toggle_task_completion,
@@ -93,13 +93,14 @@ pub enum QaAct {
     ApplyTokenHint { is_project: bool, id: String, value: String },
     DateShortcut(u8),
     CalShiftMonth(i32),
-    CalToggleLunar,
     SelectDate(Date),
     ToggleMultiDay,
     ClearDate,
     TimeSelectMinutes(bool),
     TimeSetPm(bool),
     TimePickGrid(u8),
+    TimeToggleKeyboard,
+    TimeConfirm,
     ClearTime,
     SetDuration(Option<i64>),
     SetPriority(Priority),
@@ -116,6 +117,9 @@ pub enum QaAct {
     AddSubtask,
     ToggleSubtask(String),
     RemoveSubtask(String),
+    PickAttachments,
+    RemoveAttachment(String),
+    PasteClipboardAttachment,
     ToggleNlp,
     SelectProject(Option<String>),
     PickNewProjectColor(String),
@@ -168,9 +172,9 @@ pub struct QuickAddDraft {
     pub end_date: Option<Date>,
     pub multi_day: bool,
     pub cal_anchor: Date,
-    pub cal_show_lunar: bool,
     pub time_hhmm: Option<(u8, u8)>,
     pub time_selecting_minutes: bool,
+    pub time_keyboard_mode: bool,
     pub duration_mins: Option<i64>,
     pub priority: Priority,
     pub reminder_offsets: Vec<i64>,
@@ -183,6 +187,7 @@ pub struct QuickAddDraft {
     pub repeat_lunar: bool,
     pub show_subtasks: bool,
     pub subtasks: Vec<QaSubtaskDraft>,
+    pub attachments: Vec<AttachmentRecord>,
     pub nlp_enabled: bool,
     pub project_id: Option<String>,
     pub new_project_color: String,
@@ -198,9 +203,9 @@ impl QuickAddDraft {
             end_date: None,
             multi_day: false,
             cal_anchor: Date::new(today.y, today.m, 1),
-            cal_show_lunar: true,
             time_hhmm: None,
             time_selecting_minutes: false,
+            time_keyboard_mode: false,
             duration_mins: None,
             priority: Priority::None,
             reminder_offsets: Vec::new(),
@@ -213,6 +218,7 @@ impl QuickAddDraft {
             repeat_lunar: false,
             show_subtasks: false,
             subtasks: Vec::new(),
+            attachments: Vec::new(),
             nlp_enabled: true,
             project_id: None,
             new_project_color: "#4772FA".into(),
@@ -345,6 +351,32 @@ impl QuickAddDraft {
         self.time_hhmm = Some((next_h, cur_m));
     }
 
+    pub fn parse_manual_time(hh_text: &str, mm_text: &str, is_pm: bool) -> Option<(u8, u8)> {
+        let hh = hh_text.trim().parse::<u8>().ok()?;
+        let mm = mm_text.trim().parse::<u8>().ok()?;
+        if hh >= 24 || mm >= 60 {
+            return None;
+        }
+        let h24 = if (1..=12).contains(&hh) {
+            let base = hh % 12;
+            if is_pm {
+                base + 12
+            } else {
+                base
+            }
+        } else {
+            hh
+        };
+        Some((h24, mm))
+    }
+
+    pub fn dial_point(cx: f32, cy: f32, ring_r: f32, value: u8, picking_minutes: bool) -> (f32, f32) {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        let angle = if picking_minutes { -FRAC_PI_2 + f32::from(value % 60) * (TAU / 60.0) } else { -FRAC_PI_2 + f32::from(value % 12) * (TAU / 12.0) };
+        let (sin_a, cos_a) = angle.sin_cos();
+        (cx + ring_r * cos_a, cy + ring_r * sin_a)
+    }
+
     pub fn time_display(&self) -> (String, String, bool) {
         let (h24, m) = self.time_hhmm.unwrap_or((9, 0));
         let is_pm = h24 >= 12;
@@ -388,6 +420,7 @@ pub struct TaskItem {
     pub has_notes: bool,
     pub subtask_done: usize,
     pub subtask_total: usize,
+    pub attachments: Vec<AttachmentRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -635,6 +668,72 @@ impl NotoTasksStore {
         let _ = save_tasks_snapshot(&ws.tasks_path, &self.snapshot);
     }
 
+    pub fn attachments_dir(&self) -> Option<PathBuf> {
+        self.workspace.as_ref().map(|ws| notoplus_storage::attachments_dir_for_tasks_path(&ws.tasks_path))
+    }
+
+    pub fn vault_dir(&self) -> Option<PathBuf> {
+        self.workspace.as_ref().and_then(|ws| ws.tasks_path.parent().map(std::path::Path::to_path_buf))
+    }
+
+    pub fn pick_qa_attachments(&mut self) -> usize {
+        let Some(vault) = self.vault_dir() else { return 0 };
+        let Ok(paths) = notoplus_platform::pick_attachment_files(tr("Attach"), None) else { return 0 };
+        let now_ms = Self::now_ms();
+        let mut added = 0usize;
+        for src in paths {
+            if let Ok((rec, _)) = notoplus_storage::store_attachment_from_path(&vault, &src, now_ms) {
+                self.qa.attachments.push(rec);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn remove_qa_attachment(&mut self, att_id: &str) -> bool {
+        let Some(pos) = self.qa.attachments.iter().position(|a| a.id == att_id) else {
+            return false;
+        };
+        let rem = self.qa.attachments.remove(pos);
+        if self.qa.editing_task_id.is_none() {
+            if let Some(vault) = self.vault_dir() {
+                let _ = notoplus_storage::delete_attachment_file(&vault, &rem);
+            }
+        }
+        true
+    }
+
+    pub fn paste_qa_clipboard_attachments(&mut self) -> usize {
+        let Some(vault) = self.vault_dir() else { return 0 };
+        let now_ms = Self::now_ms();
+        if let Some(img) = notoplus_platform::read_clipboard_image_png() {
+            if let Ok((rec, _)) = notoplus_storage::store_attachment_bytes(&vault, &img.file_name, Some("image/png"), &img.png_bytes, now_ms) {
+                self.qa.attachments.push(rec);
+                return 1;
+            }
+            return 0;
+        }
+        let mut added = 0usize;
+        for src in notoplus_platform::read_clipboard_file_paths() {
+            if let Ok((rec, _)) = notoplus_storage::store_attachment_from_path(&vault, &src, now_ms) {
+                self.qa.attachments.push(rec);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn cleanup_qa_draft_attachments(&mut self) {
+        if self.qa.editing_task_id.is_some() {
+            return;
+        }
+        if let Some(vault) = self.vault_dir() {
+            for att in &self.qa.attachments {
+                let _ = notoplus_storage::delete_attachment_file(&vault, att);
+            }
+        }
+    }
+
     fn now_ms() -> i64 {
         Local::now().timestamp_millis()
     }
@@ -715,6 +814,7 @@ impl NotoTasksStore {
             has_notes,
             subtask_done: sd,
             subtask_total: st,
+            attachments: t.attachments.clone().unwrap_or_default(),
         }
     }
 
@@ -1096,6 +1196,7 @@ impl NotoTasksStore {
             .map(|c| QaSubtaskDraft { id: c.id.clone(), title: c.title.clone(), completed: c.completed })
             .collect();
         draft.show_subtasks = !draft.subtasks.is_empty();
+        draft.attachments = t.attachments.clone().unwrap_or_default();
         self.qa = draft;
         let desc = t.description.as_deref().map(parse_task_description_display).unwrap_or_default();
         Some((t.title, desc))
@@ -1384,6 +1485,7 @@ impl NotoTasksStore {
                 tags: Some(tags),
                 repeat_config: Some(repeat_config),
                 reminders: Some(reminders),
+                attachments: Some((!self.qa.attachments.is_empty()).then(|| self.qa.attachments.clone())),
             };
             if update_task_in_snapshot(&mut self.snapshot, &edit_id, patch, now_ms).is_err() {
                 return false;
@@ -1432,6 +1534,7 @@ impl NotoTasksStore {
             tags,
             repeat_config,
             reminders,
+            attachments: (!self.qa.attachments.is_empty()).then(|| self.qa.attachments.clone()),
         };
 
         let Ok(task_id) = create_task_in_snapshot(&mut self.snapshot, input, now_ms) else {
@@ -2097,5 +2200,69 @@ mod tests {
         // <= 6 rows has zero scrollable range.
         let (s_small, max_small) = NotoTasksStore::clamp_project_picker_scroll(40.0, 4, vis_h, PROJECT_PICKER_ROW_H);
         assert_eq!((s_small, max_small), (0.0, 0.0));
+    }
+
+    #[test]
+    fn radial_clock_dial_point_and_manual_time_parsing_cover_boundaries() {
+        let (tx, ty) = QuickAddDraft::dial_point(100.0, 100.0, 80.0, 12, false);
+        assert!((tx - 100.0).abs() < 0.01 && (ty - 20.0).abs() < 0.01);
+        let (rx, ry) = QuickAddDraft::dial_point(100.0, 100.0, 80.0, 3, false);
+        assert!((rx - 180.0).abs() < 0.01 && (ry - 100.0).abs() < 0.01);
+        let (bx, by) = QuickAddDraft::dial_point(100.0, 100.0, 80.0, 30, true);
+        assert!((bx - 100.0).abs() < 0.01 && (by - 180.0).abs() < 0.01);
+
+        assert_eq!(QuickAddDraft::parse_manual_time("01", "00", true), Some((13, 0)));
+        assert_eq!(QuickAddDraft::parse_manual_time("12", "15", false), Some((0, 15)));
+        assert_eq!(QuickAddDraft::parse_manual_time("14", "23", false), Some((14, 23)));
+        assert_eq!(QuickAddDraft::parse_manual_time("24", "00", false), None);
+        assert_eq!(QuickAddDraft::parse_manual_time("08", "60", false), None);
+    }
+
+    #[test]
+    fn qa_attachments_persist_on_create_and_edit_roundtrip() {
+        let today = Date::new(2026, 12, 29);
+        let mut st = NotoTasksStore::empty(today);
+        let att1 = AttachmentRecord {
+            id: "att-1".into(),
+            name: "pasted_20261229.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 2048,
+            sha256: Some("abc".into()),
+            cloud_file_id: None,
+            cloud_provider: None,
+            created_at: 1_700_000_000_000,
+        };
+        let att2 = AttachmentRecord {
+            id: "att-2".into(),
+            name: "spec.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size_bytes: 4096,
+            sha256: Some("def".into()),
+            cloud_file_id: None,
+            cloud_provider: None,
+            created_at: 1_700_000_000_001,
+        };
+
+        st.qa.open = true;
+        st.qa.attachments.push(att1.clone());
+        assert!(st.submit_qa("Review screenshot", ""));
+        assert!(st.qa.attachments.is_empty(), "submit_qa must clear draft attachments");
+
+        let created = st.snapshot.tasks.iter().find(|t| t.title == "Review screenshot").expect("created task");
+        let created_id = created.id.clone();
+        assert_eq!(created.attachments.as_ref().map(Vec::len), Some(1));
+        assert_eq!(created.attachments.as_ref().unwrap()[0].id, "att-1");
+
+        // Edit roundtrip hydrates existing attachments, allows adding & removing cleanly.
+        assert!(st.begin_edit_task(&created_id).is_some());
+        assert_eq!(st.qa.attachments.len(), 1);
+        st.qa.attachments.push(att2);
+        assert!(st.remove_qa_attachment("att-1"));
+        assert!(st.submit_qa("Review screenshot", "updated"));
+
+        let updated = st.snapshot.tasks.iter().find(|t| t.id == created_id).expect("updated task");
+        let saved_atts = updated.attachments.as_deref().expect("updated attachments");
+        assert_eq!(saved_atts.len(), 1);
+        assert_eq!(saved_atts[0].id, "att-2");
     }
 }

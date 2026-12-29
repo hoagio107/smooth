@@ -18,6 +18,7 @@ smooth-compose.workspace = true
 smooth-platform.workspace = true
 chrono = "0.4"
 notoplus-domain = { path = "E:/NotoTasks/crates/notoplus-domain" }
+notoplus-platform = { path = "E:/NotoTasks/crates/notoplus-platform" }
 notoplus-storage = { path = "E:/NotoTasks/crates/notoplus-storage" }
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }

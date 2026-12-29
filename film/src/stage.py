@@ -93,10 +93,6 @@ def ease_out(u):
     return 1 - (1 - u) ** 4
 
 
-def expo_out(u):
-    return 1 if u >= 1 else 1 - 2 ** (-10 * u)
-
-
 def inout(u):
     return 8 * u**4 if u < 0.5 else 1 - 8 * (1 - u) ** 4
 
@@ -116,11 +112,6 @@ def ramp(t, a, b, e=smooth):
 def pulse(t, t0, rise, fall):
     u = t - t0
     return 0.0 if u < -rise else (1 + u / rise) ** 2 if u < 0 else math.exp(-u / fall)
-
-
-# ---- space ----------------------------------------------------------------------------------
-def mat(*r):
-    return np.array(r, 'f8')
 
 
 ID = np.eye(4)
@@ -298,10 +289,6 @@ void main(){
   vec3 c=rgb(uv); vec2 g=floor(gl_FragCoord.xy); float n=hash(vec3(g,seed))+hash(vec3(g+7.,seed+3.))-1.; o=vec4(c+n*grain*(1.-.6*dot(c,vec3(.33))),1.);
 #endif
 }"""
-
-
-def hexa(h, a=1.0):
-    return (*rgb(h), a)
 
 
 FONT = 'C:/Windows/Fonts/SegUIVar.ttf'

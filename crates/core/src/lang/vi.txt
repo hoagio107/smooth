@@ -776,3 +776,4 @@ New project = Dự án mới
 New project... = Dự án mới...
 No projects yet — type a name above to create one = Chưa có dự án — nhập tên ở trên để tạo
 Results = Kết quả
+Attach = Đính kèm

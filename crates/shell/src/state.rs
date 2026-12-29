@@ -112,6 +112,8 @@ pub enum Field {
     NotoSubtask,
     NotoTagSearch,
     NotoProjSearch,
+    NotoTimeHh,
+    NotoTimeMm,
     NotoSearch,
     NotoNewProject,
     NotoInlineSubtask,

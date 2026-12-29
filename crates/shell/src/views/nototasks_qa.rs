@@ -99,8 +99,23 @@ fn compute_prop_anchors(ui: &Ui, card_r: Rect, has_hints: bool, has_chips: bool)
     }
     r.cut_top(28.0 + 8.0);
     let qa = &ui.st.noto.qa;
-    if qa.show_subtasks || !qa.subtasks.is_empty() {
-        r.cut_top(1.0 + 6.0 + qa.subtasks.len().min(4) as f32 * 30.0 + 34.0 + 8.0);
+    let has_sub_list = !qa.subtasks.is_empty();
+    let show_sub_input = qa.show_subtasks || !ui.st.draft(Field::NotoSubtask).trim().is_empty();
+    if has_sub_list || show_sub_input {
+        let list_h = qa.subtasks.len().min(4) as f32 * 26.0;
+        let in_h = if show_sub_input {
+            if has_sub_list {
+                32.0
+            } else {
+                30.0
+            }
+        } else {
+            0.0
+        };
+        r.cut_top(1.0 + 4.0 + list_h + in_h + 6.0);
+    }
+    if !qa.attachments.is_empty() {
+        r.cut_top(26.0 + 6.0);
     }
     let specs = build_prop_specs(ui.st);
     let mut row_r = r.cut_top(32.0);
@@ -293,6 +308,20 @@ fn build_prop_specs(st: &State) -> Vec<PropSpec> {
         sub_kind: QaSub::None,
     });
 
+    let att_lbl = (!qa.attachments.is_empty()).then(|| qa.attachments.len().to_string());
+    specs.push(PropSpec {
+        glyph: g::ATTACH,
+        label: att_lbl.clone(),
+        tip: tr("Attach"),
+        is_open: false,
+        is_filled: att_lbl.is_some(),
+        is_soft: false,
+        fill_override: None,
+        clear_act: None,
+        act: QaAct::PickAttachments,
+        sub_kind: QaSub::None,
+    });
+
     specs.push(PropSpec {
         glyph: g::BOLT,
         label: None,
@@ -348,10 +377,18 @@ fn compute_card_height(st: &State, has_hints: bool, has_chips: bool, prop_rows: 
         h += 24.0 + 6.0;
     }
     h += 28.0 + 8.0; // description + gap
-    if qa.show_subtasks || !qa.subtasks.is_empty() {
-        h += 1.0 + 6.0;
-        h += qa.subtasks.len().min(4) as f32 * 30.0;
-        h += 34.0 + 8.0; // inline add subtask input
+    let has_sub_list = !qa.subtasks.is_empty();
+    let show_sub_input = qa.show_subtasks || !st.draft(Field::NotoSubtask).trim().is_empty();
+    if has_sub_list || show_sub_input {
+        h += 1.0 + 4.0;
+        h += qa.subtasks.len().min(4) as f32 * 26.0;
+        if show_sub_input {
+            h += if has_sub_list { 32.0 } else { 30.0 };
+        }
+        h += 6.0;
+    }
+    if !qa.attachments.is_empty() {
+        h += 26.0 + 6.0;
     }
     h += prop_rows as f32 * 32.0 + (prop_rows.saturating_sub(1) as f32) * 5.0;
     h += 10.0 + 1.0 + 10.0; // divider spacing
@@ -452,33 +489,66 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
     r.cut_top(8.0);
 
     // 4. Collapsible Subtasks Draft Area.
-    let show_sub = ui.st.noto.qa.show_subtasks || !ui.st.noto.qa.subtasks.is_empty();
-    if show_sub {
+    let has_sub_list = !ui.st.noto.qa.subtasks.is_empty();
+    let show_sub_input = ui.st.noto.qa.show_subtasks || !ui.st.draft(Field::NotoSubtask).trim().is_empty();
+    if has_sub_list || show_sub_input {
         ui.p.fill(r.cut_top(1.0), 0.0, c.line);
-        r.cut_top(6.0);
+        r.cut_top(4.0);
         let subs: Vec<_> = ui.st.noto.qa.subtasks.iter().take(4).cloned().collect();
         for sub in subs {
-            let mut sr = r.cut_top(30.0);
-            let chk = sr.cut_left(22.0).center(18.0, 18.0);
+            let mut sr = r.cut_top(26.0);
+            let chk = sr.cut_left(22.0).center(17.0, 17.0);
             if sub.completed {
-                ui.p.fill(chk, 9.0, c.accent);
-                ui.p.icon(g::CHECK, chk, 11.0, c.on_accent);
+                ui.p.fill(chk, 8.5, c.accent);
+                ui.p.icon(g::CHECK, chk, 10.5, c.on_accent);
             } else {
-                ui.p.stroke(chk, 9.0, 1.5, c.faint);
+                ui.p.stroke(chk, 8.5, 1.5, c.faint);
             }
-            ui.spot(chk, &sub.title, 9.0, Act::NotoQa(QaAct::ToggleSubtask(sub.id.clone()))).role = Role::Toggle(sub.completed);
-            sr.cut_left(8.0);
-            ui.icon_button(sr.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Delete"), Act::NotoQa(QaAct::RemoveSubtask(sub.id.clone())));
+            ui.spot(chk, &sub.title, 8.5, Act::NotoQa(QaAct::ToggleSubtask(sub.id.clone()))).role = Role::Toggle(sub.completed);
+            sr.cut_left(6.0);
+            ui.icon_button(sr.cut_right(24.0).center(22.0, 22.0), g::CLOSE, tr("Delete"), Act::NotoQa(QaAct::RemoveSubtask(sub.id.clone())));
             ui.text(&sub.title, sr, 13.0, 400, if sub.completed { c.faint } else { c.text });
         }
-        let mut add_sub_r = r.cut_top(34.0);
-        let add_btn = add_sub_r.cut_right(34.0).center(32.0, 32.0);
-        ui.p.fill(add_btn, 8.0, c.track);
-        ui.p.icon(g::ADD, add_btn, 14.0, c.text);
-        ui.spot(add_btn, tr("Add"), 8.0, Act::NotoQa(QaAct::AddSubtask));
-        add_sub_r.cut_right(6.0);
-        draw_borderless_field(ui, add_sub_r, Field::NotoSubtask, tr("Add subtask..."), 13.0);
-        r.cut_top(8.0);
+        if show_sub_input {
+            if has_sub_list {
+                r.cut_top(2.0);
+            }
+            let mut add_sub_r = r.cut_top(30.0);
+            let add_btn = add_sub_r.cut_right(32.0).center(30.0, 30.0);
+            ui.p.fill(add_btn, 8.0, c.track);
+            ui.p.icon(g::ADD, add_btn, 14.0, c.text);
+            ui.spot(add_btn, tr("Add"), 8.0, Act::NotoQa(QaAct::AddSubtask));
+            add_sub_r.cut_right(6.0);
+            draw_borderless_field(ui, add_sub_r, Field::NotoSubtask, tr("Add subtask..."), 13.0);
+        }
+        r.cut_top(6.0);
+    }
+
+    // 4b. Draft Attachments Strip (thumbnails / file badges + remove).
+    if !ui.st.noto.qa.attachments.is_empty() {
+        let att_row = r.cut_top(26.0);
+        let atts: Vec<_> = ui.st.noto.qa.attachments.clone();
+        let mut ax = att_row.x;
+        for att in &atts {
+            let name_w = ui.p.measure(&att.name, 11.5, 500).min(108.0);
+            let chip_w = (20.0 + 6.0 + name_w + 20.0).min(att_row.right() - ax);
+            if chip_w < 54.0 {
+                break;
+            }
+            let chip_r = rect(ax, att_row.y, chip_w, 26.0);
+            ui.p.fill(chip_r, 7.0, c.card);
+            ui.p.stroke(chip_r, 7.0, 1.0, c.line);
+            let mut ci = chip_r.inset(4.0, 3.0);
+            let thumb_r = ci.cut_left(20.0).center(20.0, 20.0);
+            super::nototasks::draw_attachment_thumb_or_badge(ui, thumb_r, att);
+            ci.cut_left(5.0);
+            let rm_r = ci.cut_right(16.0);
+            ui.p.icon(g::CLOSE, rm_r, 9.0, c.dim);
+            ui.spot(rm_r, tr("Delete"), 4.0, Act::NotoQa(QaAct::RemoveAttachment(att.id.clone())));
+            ui.text(&att.name, ci, 11.5, 500, c.text);
+            ax += chip_w + 5.0;
+        }
+        r.cut_top(6.0);
     }
 
     // 5. Properties Bar (single row, wraps cleanly if multiple active pills expand).
@@ -615,10 +685,10 @@ fn sub_popover_size(st: &State, sub: QaSub) -> (f32, f32) {
             let first = Date::new(qa.cal_anchor.y, qa.cal_anchor.m, 1);
             let start = first.week_start(st.cfg.general.week_starts_monday);
             let weeks = ((first.days() - start.days()) as usize + first.month_len() as usize).div_ceil(7);
-            let row_h = if qa.cal_show_lunar { 36.0 } else { 28.0 };
+            let row_h = 36.0;
             (318.0, 20.0 + 40.0 + 9.0 + 30.0 + 20.0 + weeks as f32 * row_h + 34.0 + 9.0 + 34.0 + 18.0)
         }
-        QaSub::Time => (276.0, 298.0),
+        QaSub::Time => (292.0, if qa.time_keyboard_mode { 216.0 } else { 378.0 }),
         QaSub::Duration => (276.0, 174.0),
         QaSub::Priority => (208.0, 194.0),
         QaSub::Reminder => {
@@ -698,29 +768,25 @@ fn draw_schedule_sub(ui: &mut Ui, mut a: Rect) {
     let qa = &st.noto.qa;
     let today = st.today();
 
-    // 4 circular shortcuts: Today / Tomorrow / Next Week / Next Month
+    // 4 TickTick-style circular icon shortcuts: Today / Tomorrow / Next Week / Next Month
     let sc_cols = a.cut_top(40.0).columns(4, 6.0);
-    let shortcuts = [(g::SUN, tr("Today"), 0u8), (g::CLOCK, tr("Tomorrow"), 1), (g::CALENDAR, tr("Next week"), 2), (g::MOON, tr("Next month"), 3)];
-    for ((gl, tip, idx), col_r) in shortcuts.into_iter().zip(sc_cols) {
+    let shortcuts =
+        [(g::SUN, tr("Today"), 0u8, today), (g::CALENDAR_DAY, tr("Tomorrow"), 1, today.add(1)), (g::CALENDAR, tr("Next week"), 2, today.add(7)), (g::MOON, tr("Next month"), 3, today.add_months(1))];
+    for ((gl, tip, idx, target_d), col_r) in shortcuts.into_iter().zip(sc_cols) {
         let b = col_r.center(36.0, 36.0);
-        ui.p.fill(b, 18.0, c.track);
-        ui.p.icon(gl, b, 16.0, c.text);
+        let active = qa.date == Some(target_d) && !qa.multi_day;
+        ui.p.fill(b, 18.0, if active { c.accent.alpha(0.22) } else { c.track });
+        ui.p.icon(gl, b, 16.0, if active { c.accent } else { c.text });
         ui.spot(b, tip, 18.0, Act::NotoQa(QaAct::DateShortcut(idx))).tip = Some(tip.into());
     }
     a.cut_top(4.0);
     ui.p.fill(a.cut_top(1.0), 0.0, c.line);
     a.cut_top(4.0);
 
-    // Month header: < Month Year [🌙] >
+    // Month header: < Month Year > (lunar calendar is always enabled by default)
     let mut head = a.cut_top(30.0);
     ui.icon_button(head.cut_left(28.0).center(26.0, 26.0), g::LEFT, tr("Earlier"), Act::NotoQa(QaAct::CalShiftMonth(-1)));
     ui.icon_button(head.cut_right(28.0).center(26.0, 26.0), g::RIGHT, tr("Later"), Act::NotoQa(QaAct::CalShiftMonth(1)));
-    let moon_r = head.cut_right(28.0).center(26.0, 26.0);
-    if qa.cal_show_lunar {
-        ui.p.fill(moon_r, 8.0, c.accent.alpha(0.20));
-    }
-    ui.p.icon(g::MOON, moon_r, 13.0, if qa.cal_show_lunar { c.accent } else { c.dim });
-    ui.spot(moon_r, tr("Lunar"), 8.0, Act::NotoQa(QaAct::CalToggleLunar));
     let m_title = format!("{} {}", month(qa.cal_anchor.m), qa.cal_anchor.y);
     ui.center(&m_title, head, 13.0, 600, c.text);
 
@@ -731,9 +797,9 @@ fn draw_schedule_sub(ui: &mut Ui, mut a: Rect) {
         ui.center(weekday_short(start.add(i as i64).weekday()).trim_end_matches('.'), col_r, 11.0, 500, c.faint);
     }
 
-    // Calendar days
+    // Calendar days (solar + lunar always enabled)
     let weeks = ((first.days() - start.days()) as usize + first.month_len() as usize).div_ceil(7);
-    let row_h = if qa.cal_show_lunar { 36.0 } else { 28.0 };
+    let row_h = 36.0;
     for w in 0..weeks {
         for (i, cell) in a.cut_top(row_h).columns(7, 2.0).into_iter().enumerate() {
             let d = start.add((w * 7 + i) as i64);
@@ -757,21 +823,17 @@ fn draw_schedule_sub(ui: &mut Ui, mut a: Rect) {
             } else {
                 c.text
             };
-            if qa.cal_show_lunar {
-                let lunar = solar_to_lunar(d);
-                let lt = if lunar.day == 1 || lunar.day == 15 { format!("{}/{}", lunar.day, lunar.month) } else { lunar.day.to_string() };
-                let lcol = if is_sel {
-                    c.on_accent.alpha(0.85)
-                } else if lunar.day == 1 || lunar.day == 15 {
-                    c.accent
-                } else {
-                    c.dim
-                };
-                ui.center(&d.d.to_string(), rect(q.x, q.y + 2.0, q.w, 17.0), 12.0, 600, fg);
-                ui.center(&lt, rect(q.x, q.y + 18.0, q.w, 13.0), 10.0, 400, lcol);
+            let lunar = solar_to_lunar(d);
+            let lt = if lunar.day == 1 || lunar.day == 15 { format!("{}/{}", lunar.day, lunar.month) } else { lunar.day.to_string() };
+            let lcol = if is_sel {
+                c.on_accent.alpha(0.85)
+            } else if lunar.day == 1 || lunar.day == 15 {
+                c.accent
             } else {
-                ui.center(&d.d.to_string(), q, 12.0, 600, fg);
-            }
+                c.dim
+            };
+            ui.center(&d.d.to_string(), rect(q.x, q.y + 2.0, q.w, 17.0), 12.0, 600, fg);
+            ui.center(&lt, rect(q.x, q.y + 18.0, q.w, 13.0), 10.0, 400, lcol);
             ui.spot(q, &format!("{:02}/{:02}", d.d, d.m), 8.0, Act::NotoQa(QaAct::SelectDate(d)));
         }
     }
@@ -795,56 +857,130 @@ fn draw_time_sub(ui: &mut Ui, mut a: Rect) {
     let c = ui.c;
     let qa = &ui.st.noto.qa;
     let (h_str, m_str, is_pm) = qa.time_display();
+    let (h24, min) = qa.time_hhmm.unwrap_or((9, 0));
+    let h12: u8 = match h24 % 12 {
+        0 => 12,
+        n => n,
+    };
+    let picking_min = qa.time_selecting_minutes;
+    let kb_mode = qa.time_keyboard_mode;
+    let compact = a.h < 310.0;
 
-    // Header
-    let mut head = a.cut_top(28.0);
-    ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::NotoQa(QaAct::CloseSub));
-    ui.text(tr("Time"), head.inset(4.0, 0.0), 13.0, 600, c.text);
-    a.cut_top(4.0);
-    ui.p.fill(a.cut_top(1.0), 0.0, c.line);
-    a.cut_top(8.0);
+    // 1. Header ("Time" / "Chọn giờ")
+    ui.text(tr("Time"), a.cut_top(if compact { 20.0 } else { 24.0 }).inset(2.0, 0.0), if compact { 13.5 } else { 15.0 }, 600, c.text);
+    a.cut_top(if compact { 6.0 } else { 10.0 });
 
-    // Digital HH : MM + AM/PM
-    let dig = a.cut_top(54.0).center(190.0, 54.0);
-    let h_box = rect(dig.x, dig.y, 58.0, 54.0);
-    let colon = rect(dig.x + 58.0, dig.y, 18.0, 54.0);
-    let m_box = rect(dig.x + 76.0, dig.y, 58.0, 54.0);
-    let am_box = rect(dig.x + 144.0, dig.y, 46.0, 25.0);
-    let pm_box = rect(dig.x + 144.0, dig.y + 29.0, 46.0, 25.0);
+    // 2. Reserve footer at the bottom (Left: Keyboard <-> Clock toggle; Right: Clear + OK)
+    let mut foot = a.cut_bottom(32.0);
+    a.cut_bottom(if compact { 6.0 } else { 10.0 });
 
-    ui.p.fill(h_box, 10.0, if !qa.time_selecting_minutes { c.accent.alpha(0.20) } else { c.track });
-    ui.center(&h_str, h_box, 22.0, 700, if !qa.time_selecting_minutes { c.accent } else { c.text });
-    ui.spot(h_box, tr("Hour"), 10.0, Act::NotoQa(QaAct::TimeSelectMinutes(false)));
+    // 3. Top digital HH : MM + unified stacked AM/PM box
+    let top_h = if compact { 54.0 } else { 62.0 };
+    let top_r = a.cut_top(top_h);
+    let ampm_w = 50.0;
+    let gap_ampm = 10.0;
+    let colon_w = 16.0;
+    let box_w = ((top_r.w - ampm_w - gap_ampm - colon_w) * 0.5).clamp(58.0, 86.0);
+    let total_w = box_w * 2.0 + colon_w + gap_ampm + ampm_w;
+    let mut row = top_r.center(total_w, top_h);
+    let h_box = row.cut_left(box_w);
+    let colon = row.cut_left(colon_w);
+    let m_box = row.cut_left(box_w);
+    row.cut_left(gap_ampm);
+    let ampm_r = row.cut_left(ampm_w);
 
-    ui.center(":", colon, 22.0, 700, c.dim);
-
-    ui.p.fill(m_box, 10.0, if qa.time_selecting_minutes { c.accent.alpha(0.20) } else { c.track });
-    ui.center(&m_str, m_box, 22.0, 700, if qa.time_selecting_minutes { c.accent } else { c.text });
-    ui.spot(m_box, tr("Minute"), 10.0, Act::NotoQa(QaAct::TimeSelectMinutes(true)));
-
-    ui.button(am_box, None, "AM", if !is_pm { Kind::Primary } else { Kind::Normal }, Act::NotoQa(QaAct::TimeSetPm(false)));
-    ui.button(pm_box, None, "PM", if is_pm { Kind::Primary } else { Kind::Normal }, Act::NotoQa(QaAct::TimeSetPm(true)));
-
-    a.cut_top(10.0);
-
-    // 4×3 Hour (1..12) or Minute (00..55) grid
-    let grid: [[u8; 4]; 3] = if qa.time_selecting_minutes { [[0, 5, 10, 15], [20, 25, 30, 35], [40, 45, 50, 55]] } else { [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]] };
-    for row in grid {
-        let cols = a.cut_top(32.0).columns(4, 5.0);
-        for (val, cell) in row.into_iter().zip(cols) {
-            let lbl = if qa.time_selecting_minutes { format!("{val:02}") } else { val.to_string() };
-            let active = if qa.time_selecting_minutes { m_str == lbl } else { h_str == format!("{val:02}") };
-            ui.button(cell, None, &lbl, if active { Kind::Primary } else { Kind::Normal }, Act::NotoQa(QaAct::TimePickGrid(val)));
+    if kb_mode {
+        let in_h = 36.0;
+        ui.field(rect(h_box.x, h_box.y, h_box.w, in_h), Field::NotoTimeHh, "09", None, 16.0);
+        ui.field(rect(m_box.x, m_box.y, m_box.w, in_h), Field::NotoTimeMm, "00", None, 16.0);
+        ui.center(tr("Hour"), rect(h_box.x, h_box.y + in_h + 2.0, h_box.w, 16.0), 11.0, 500, c.dim);
+        ui.center(tr("Minute"), rect(m_box.x, m_box.y + in_h + 2.0, m_box.w, 16.0), 11.0, 500, c.dim);
+    } else {
+        let inactive_bg = if c.dark { c.track } else { c.accent.alpha(0.12) };
+        let inactive_fg = if c.dark { c.text } else { c.accent };
+        for (br, val, active, to_min, lbl) in [(h_box, &h_str, !picking_min, false, tr("Hour")), (m_box, &m_str, picking_min, true, tr("Minute"))] {
+            ui.p.fill(br, 10.0, if active { c.accent } else { inactive_bg });
+            if !active {
+                ui.p.stroke(br, 10.0, 1.0, c.line);
+            }
+            ui.center(val, br, if compact { 26.0 } else { 30.0 }, 700, if active { c.on_accent } else { inactive_fg });
+            ui.spot(br, lbl, 10.0, Act::NotoQa(QaAct::TimeSelectMinutes(to_min)));
         }
-        a.cut_top(5.0);
+    }
+    ui.center(":", colon, 28.0, 700, c.text);
+
+    // Unified stacked AM / PM container
+    let ampm_border = if c.dark { c.line } else { c.accent.alpha(0.55) };
+    if c.dark {
+        ui.p.fill(ampm_r, 10.0, c.track);
+    }
+    ui.p.stroke(ampm_r, 10.0, 1.2, ampm_border);
+    let ai = ampm_r.inset(2.0, 2.0);
+    let half_h = ai.h * 0.5;
+    let am_r = rect(ai.x, ai.y, ai.w, half_h);
+    let pm_r = rect(ai.x, ai.y + half_h, ai.w, half_h);
+    ui.p.line(ampm_r.x + 1.0, ai.y + half_h, ampm_r.right() - 1.0, ai.y + half_h, 1.0, ampm_border);
+    let ampm_inactive_fg = if c.dark { c.text } else { c.accent };
+    for (sr, lbl, active, want_pm) in [(am_r, "AM", !is_pm, false), (pm_r, "PM", is_pm, true)] {
+        if active {
+            ui.p.fill(sr, 7.0, c.accent);
+        }
+        ui.center(lbl, sr, 12.0, 600, if active { c.on_accent } else { ampm_inactive_fg });
+        ui.spot(sr, lbl, 7.0, Act::NotoQa(QaAct::TimeSetPm(want_pm)));
     }
 
-    a.cut_top(4.0);
-    ui.p.fill(a.cut_top(1.0), 0.0, c.line);
-    a.cut_top(6.0);
-    let cols = a.cut_top(32.0).columns(2, 8.0);
-    ui.button(cols[0], None, tr("Clear"), Kind::Normal, Act::NotoQa(QaAct::ClearTime));
-    ui.button(cols[1], None, tr("Done"), Kind::Primary, Act::NotoQa(QaAct::CloseSub));
+    a.cut_top(if compact { 8.0 } else { 12.0 });
+
+    // 4. Analog Radial Clock Face (in Dial mode)
+    if !kb_mode {
+        let diam = a.w.min(a.h).clamp(152.0, 214.0);
+        let dial_r = diam * 0.5;
+        let cx = a.cx();
+        let cy = a.cy();
+        let knob_r = (dial_r * 0.185).clamp(14.0, 18.0);
+        let ring_r = (dial_r - knob_r - 5.0).max(40.0);
+        let dial_bg = if c.dark { c.track } else { c.accent.alpha(0.12) };
+        ui.p.circle(cx, cy, dial_r, dial_bg);
+
+        let sel_val = if picking_min { min } else { h12 };
+        let (kx, ky) = crate::nototasks::QuickAddDraft::dial_point(cx, cy, ring_r, sel_val, picking_min);
+        ui.p.line(cx, cy, kx, ky, 2.0, c.accent);
+        ui.p.circle(cx, cy, 4.0, c.accent);
+        ui.p.circle(kx, ky, knob_r, c.accent);
+        if picking_min && min % 5 != 0 {
+            ui.p.circle(kx, ky, 3.0, c.on_accent);
+        }
+
+        let num_sz = if diam < 176.0 { 12.0 } else { 13.5 };
+        for slot in 0..12u8 {
+            let (sx, sy) = crate::nototasks::QuickAddDraft::dial_point(cx, cy, ring_r, slot, false);
+            let hit = rect(sx - knob_r, sy - knob_r, knob_r * 2.0, knob_r * 2.0);
+            let (val, lbl, active) = if picking_min {
+                let mm = slot * 5;
+                (mm, format!("{mm:02}"), min == mm)
+            } else {
+                let hh = if slot == 0 { 12 } else { slot };
+                (hh, hh.to_string(), h12 == hh)
+            };
+            ui.center(&lbl, hit, num_sz, if active { 600 } else { 500 }, if active { c.on_accent } else { c.text });
+            ui.spot(hit, &lbl, knob_r, Act::NotoQa(QaAct::TimePickGrid(val)));
+        }
+    }
+
+    // 5. Footer: Left Keyboard <-> Clock icon; Right Clear + OK
+    let kb_btn = foot.cut_left(32.0).center(30.0, 30.0);
+    if kb_mode {
+        ui.p.fill(kb_btn, 8.0, c.accent.alpha(0.20));
+    }
+    ui.p.icon(if kb_mode { g::CLOCK } else { g::KEYBOARD }, kb_btn, 15.0, if kb_mode { c.accent } else { c.dim });
+    let kb_tip = if kb_mode { tr("Clock") } else { tr("Keyboard") };
+    ui.spot(kb_btn, kb_tip, 8.0, Act::NotoQa(QaAct::TimeToggleKeyboard)).tip = Some(kb_tip.into());
+
+    let ok_r = foot.cut_right(62.0);
+    ui.button(ok_r, None, "OK", Kind::Primary, Act::NotoQa(QaAct::TimeConfirm));
+    foot.cut_right(6.0);
+    let clr_r = foot.cut_right(76.0);
+    ui.button(clr_r, None, tr("Clear"), Kind::Normal, Act::NotoQa(QaAct::ClearTime));
 }
 
 fn draw_duration_sub(ui: &mut Ui, mut a: Rect) {

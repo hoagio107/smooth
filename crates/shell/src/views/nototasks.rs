@@ -723,6 +723,13 @@ fn draw_task_row(ui: &mut Ui, item: &TaskItem, mut r: Rect, today: Date) {
         }
     }
 
+    if !item.attachments.is_empty() && r.w > 110.0 {
+        let used_w = draw_row_attachments_trail(ui, r.right(), r.cy(), &item.attachments);
+        if used_w > 0.0 {
+            r.cut_right(used_w + 8.0);
+        }
+    }
+
     let mut meta: Vec<String> = Vec::new();
     if let Some(dl) = &item.date_label {
         meta.push(dl.clone());
@@ -757,6 +764,78 @@ fn draw_task_row(ui: &mut Ui, item: &TaskItem, mut r: Rect, today: Date) {
         }
         ui.text(&meta.join(" · "), mr, 12.0, 400, meta_col);
     }
+}
+
+pub(super) fn draw_attachment_thumb_or_badge(ui: &mut Ui, thumb_r: Rect, att: &notoplus_domain::models::AttachmentRecord) {
+    use notoplus_domain::attachments::{attachment_badge_spec, vault_storage_filename, AttachmentFileKind};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    thread_local! {
+        static THUMB_CACHE: RefCell<HashMap<PathBuf, Option<Rc<smooth_compose::Bitmap>>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let c = ui.c;
+    let spec = attachment_badge_spec(&att.name, &att.mime_type);
+    let mut drew_img = false;
+    if spec.kind == AttachmentFileKind::Image {
+        if let (Some(att_dir), Some(fname)) = (ui.st.noto.attachments_dir(), vault_storage_filename(&att.id, &att.name)) {
+            let img_path = att_dir.join(fname);
+            if img_path.is_file() {
+                let bmp = THUMB_CACHE.with(|cache| {
+                    let mut map = cache.borrow_mut();
+                    if let Some(hit) = map.get(&img_path) {
+                        return hit.clone();
+                    }
+                    if map.len() >= 64 {
+                        map.clear();
+                    }
+                    let loaded = smooth_platform::image::load(&img_path.to_string_lossy(), 64).ok().map(|px| smooth_compose::Bitmap::new(px.w, px.h, px.bgra));
+                    map.insert(img_path, loaded.clone());
+                    loaded
+                });
+                if let Some(bmp) = bmp {
+                    ui.p.image(&bmp, thumb_r, 5.0, 1.0);
+                    ui.p.stroke(thumb_r, 5.0, 1.0, c.line);
+                    drew_img = true;
+                }
+            }
+        }
+    }
+    if !drew_img {
+        let accent = smooth_core::color::rgb(spec.accent_rgb);
+        ui.p.fill(thumb_r, 5.0, accent.alpha(0.20));
+        ui.p.stroke(thumb_r, 5.0, 1.0, accent.alpha(0.55));
+        ui.center(&spec.short_label, thumb_r, if thumb_r.w <= 20.0 { 7.0 } else { 8.0 }, 700, accent);
+    }
+}
+
+fn draw_row_attachments_trail(ui: &mut Ui, right_x: f32, center_y: f32, attachments: &[notoplus_domain::models::AttachmentRecord]) -> f32 {
+    use notoplus_domain::attachments::{extra_attachments_badge, primary_preview_attachment};
+
+    let Some(primary) = primary_preview_attachment(attachments) else {
+        return 0.0;
+    };
+    let c = ui.c;
+    let thumb_sz = 24.0;
+    let extra = extra_attachments_badge(attachments.len());
+    let extra_w = extra.as_ref().map_or(0.0, |lbl| if lbl.len() >= 3 { 26.0 } else { 22.0 });
+    let gap = if extra.is_some() { 4.0 } else { 0.0 };
+    let total_w = thumb_sz + gap + extra_w;
+    let thumb_r = rect(right_x - total_w, center_y - thumb_sz * 0.5, thumb_sz, thumb_sz);
+
+    draw_attachment_thumb_or_badge(ui, thumb_r, primary);
+
+    if let Some(badge) = extra {
+        let badge_r = rect(thumb_r.right() + gap, center_y - 9.5, extra_w, 19.0);
+        ui.p.fill(badge_r, 5.0, c.card);
+        ui.p.stroke(badge_r, 5.0, 1.0, c.line);
+        ui.center(&badge, badge_r, 10.5, 600, c.dim);
+    }
+    total_w
 }
 
 fn draw_inline_detail(ui: &mut Ui, detail: &TaskDetail, outer: Rect, today: Date) {

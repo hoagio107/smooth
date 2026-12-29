@@ -772,3 +772,4 @@ New project = Nowy projekt
 New project... = Nowy projekt...
 No projects yet — type a name above to create one = Brak projektów — wpisz nazwę powyżej, aby utworzyć
 Results = Wyniki
+Attach = Załącz

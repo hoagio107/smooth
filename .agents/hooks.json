@@ -1,0 +1,46 @@
+{
+  "rem-graph-ponytail": {
+    "PreInvocation": [
+      {
+        "command": "node ./hooks/rem-graph/ponytail.mjs --client=antigravity pre-invocation",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "SessionStart": [
+      {
+        "command": "node ./hooks/rem-graph/ponytail.mjs --client=antigravity session-start",
+        "timeout": 5,
+        "type": "command"
+      }
+    ]
+  },
+  "rem-graph-read-guard": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "node ./hooks/rem-graph/antigravity-adapter.mjs large-read-guard",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "read_file|view_file"
+      }
+    ]
+  },
+  "rem-graph-search-guard": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "node ./hooks/rem-graph/antigravity-adapter.mjs search-method-guard",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command|grep_search|.*rem_graph_explore|.*rem_graph_semantic"
+      }
+    ]
+  }
+}

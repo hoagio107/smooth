@@ -851,6 +851,9 @@ impl App {
             Field::NotoProjSearch => {
                 self.noto_qa_act(crate::nototasks::QaAct::CreateProject);
             }
+            Field::NotoTimeHh | Field::NotoTimeMm => {
+                self.noto_qa_act(crate::nototasks::QaAct::TimeConfirm);
+            }
             Field::NotoSearch => {}
             Field::NotoNewProject => {
                 if self.st.noto.can_create_project(&text).is_some() {
@@ -1022,7 +1025,7 @@ impl App {
         self.dirty |= topic::EDIT;
     }
 
-    fn noto_qa_act(&mut self, act: crate::nototasks::QaAct) {
+    pub(crate) fn noto_qa_act(&mut self, act: crate::nototasks::QaAct) {
         use crate::nototasks::{QaAct, QaSub, QaSubtaskDraft};
         let today = self.st.today();
         match act {
@@ -1073,6 +1076,7 @@ impl App {
                         }
                         QaSub::Time => {
                             self.st.noto.qa.time_selecting_minutes = false;
+                            self.st.noto.qa.time_keyboard_mode = false;
                             self.set_field(None);
                         }
                         QaSub::Tags => self.set_field(Some(Field::NotoTagSearch)),
@@ -1084,6 +1088,7 @@ impl App {
             }
             QaAct::CloseSub => {
                 self.st.noto.qa.active_sub = QaSub::None;
+                self.st.noto.qa.time_keyboard_mode = false;
                 self.st.drafts.insert(Field::NotoTagSearch, TextBox::default());
                 self.st.drafts.insert(Field::NotoProjSearch, TextBox::default());
                 self.set_field(Some(Field::NotoTask));
@@ -1122,10 +1127,6 @@ impl App {
                 self.st.noto.qa.cal_anchor = self.st.noto.qa.cal_anchor.add_months(delta);
                 self.dirty |= topic::VIEW;
             }
-            QaAct::CalToggleLunar => {
-                self.st.noto.qa.cal_show_lunar ^= true;
-                self.dirty |= topic::VIEW;
-            }
             QaAct::SelectDate(d) => {
                 self.st.noto.qa.select_date(d);
                 self.dirty |= topic::VIEW;
@@ -1159,10 +1160,46 @@ impl App {
                 self.st.noto.qa.set_time_grid_val(val);
                 self.dirty |= topic::VIEW;
             }
+            QaAct::TimeToggleKeyboard => {
+                if self.st.noto.qa.time_keyboard_mode {
+                    let (cur_h, _) = self.st.noto.qa.time_hhmm.unwrap_or((9, 0));
+                    let hh_s = self.st.draft(Field::NotoTimeHh).to_string();
+                    let mm_s = self.st.draft(Field::NotoTimeMm).to_string();
+                    if let Some(parsed) = crate::nototasks::QuickAddDraft::parse_manual_time(&hh_s, &mm_s, cur_h >= 12) {
+                        self.st.noto.qa.time_hhmm = Some(parsed);
+                    }
+                    self.st.noto.qa.time_keyboard_mode = false;
+                    self.set_field(None);
+                } else {
+                    let (h_str, m_str, _) = self.st.noto.qa.time_display();
+                    self.st.drafts.insert(Field::NotoTimeHh, TextBox::new(&h_str));
+                    self.st.drafts.insert(Field::NotoTimeMm, TextBox::new(&m_str));
+                    self.st.noto.qa.time_keyboard_mode = true;
+                    self.set_field(Some(Field::NotoTimeHh));
+                }
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            QaAct::TimeConfirm => {
+                let (cur_h, cur_m) = self.st.noto.qa.time_hhmm.unwrap_or((9, 0));
+                if self.st.noto.qa.time_keyboard_mode {
+                    let hh_s = self.st.draft(Field::NotoTimeHh).to_string();
+                    let mm_s = self.st.draft(Field::NotoTimeMm).to_string();
+                    let parsed = crate::nototasks::QuickAddDraft::parse_manual_time(&hh_s, &mm_s, cur_h >= 12).unwrap_or((cur_h, cur_m));
+                    self.st.noto.qa.time_hhmm = Some(parsed);
+                } else if self.st.noto.qa.time_hhmm.is_none() {
+                    self.st.noto.qa.time_hhmm = Some((cur_h, cur_m));
+                }
+                self.st.noto.qa.time_keyboard_mode = false;
+                self.st.noto.qa.active_sub = QaSub::None;
+                self.set_field(Some(Field::NotoTask));
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
             QaAct::ClearTime => {
                 self.st.noto.qa.time_hhmm = None;
+                self.st.noto.qa.time_keyboard_mode = false;
                 self.st.noto.qa.active_sub = QaSub::None;
-                self.dirty |= topic::VIEW;
+                self.set_field(Some(Field::NotoTask));
+                self.dirty |= topic::VIEW | topic::EDIT;
             }
             QaAct::SetDuration(mins) => {
                 self.st.noto.qa.duration_mins = mins;
@@ -1222,8 +1259,11 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             QaAct::ToggleSubtasksArea => {
-                self.st.noto.qa.show_subtasks ^= true;
-                if self.st.noto.qa.show_subtasks {
+                let has_text = !self.st.draft(Field::NotoSubtask).trim().is_empty();
+                if self.st.noto.qa.show_subtasks && !has_text {
+                    self.st.noto.qa.show_subtasks = false;
+                } else {
+                    self.st.noto.qa.show_subtasks = true;
                     self.set_field(Some(Field::NotoSubtask));
                 }
                 self.dirty |= topic::VIEW;
@@ -1245,6 +1285,21 @@ impl App {
             QaAct::RemoveSubtask(id) => {
                 self.st.noto.qa.subtasks.retain(|s| s.id != id);
                 self.dirty |= topic::VIEW;
+            }
+            QaAct::PickAttachments => {
+                if self.st.noto.pick_qa_attachments() > 0 {
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            QaAct::RemoveAttachment(id) => {
+                if self.st.noto.remove_qa_attachment(&id) {
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            QaAct::PasteClipboardAttachment => {
+                if self.st.noto.paste_qa_clipboard_attachments() > 0 {
+                    self.dirty |= topic::VIEW;
+                }
             }
             QaAct::ToggleNlp => {
                 self.st.noto.qa.nlp_enabled ^= true;
@@ -1270,6 +1325,7 @@ impl App {
             }
             QaAct::ClearAll => {
                 let day = self.st.noto.day;
+                self.st.noto.cleanup_qa_draft_attachments();
                 self.st.noto.qa.clear_all(day);
                 self.clear_qa_fields();
                 self.set_field(Some(Field::NotoTask));

@@ -772,3 +772,4 @@ New project = New project
 New project... = New project...
 No projects yet — type a name above to create one = No projects yet — type a name above to create one
 Results = Results
+Attach = Прикрепить

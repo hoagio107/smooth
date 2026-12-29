@@ -28,6 +28,7 @@ pub mod g {
     pub const PREV: char = '\u{F8AC}';
     pub const BELL: char = '\u{EA8F}';
     pub const CALENDAR: char = '\u{E787}';
+    pub const CALENDAR_DAY: char = '\u{E8BF}';
     pub const ADD: char = '\u{E710}';
     pub const DOWNLOAD: char = '\u{E896}';
     pub const DELETE: char = '\u{E74D}';
@@ -65,6 +66,7 @@ pub mod g {
     pub const APPS: char = '\u{E71D}';
     pub const INFO: char = '\u{E946}';
     pub const LINK: char = '\u{E71B}';
+    pub const ATTACH: char = '\u{E723}';
     pub const SHIELD: char = '\u{EA18}';
     pub const PICTURE: char = '\u{E8B9}';
     pub const TEXT: char = '\u{E8D2}';

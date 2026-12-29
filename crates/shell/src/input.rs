@@ -731,6 +731,10 @@ impl App {
         if self.st.field == f {
             return;
         }
+        if self.st.noto.qa.show_subtasks && f != Some(Field::NotoSubtask) && self.st.draft(Field::NotoSubtask).trim().is_empty() {
+            self.st.noto.qa.show_subtasks = false;
+            self.dirty |= topic::VIEW;
+        }
         self.cancel_ime();
         self.commit_field();
         self.st.field = f;
@@ -776,6 +780,9 @@ impl App {
             VK_V if ctrl => {
                 if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
                     t.insert(&s);
+                } else if self.panel() == Some(&What::NotoTasks) && self.st.noto.qa.open {
+                    self.noto_qa_act(crate::nototasks::QaAct::PasteClipboardAttachment);
+                    return false;
                 }
             }
             _ => return false,
@@ -942,6 +949,10 @@ impl App {
                 return self.press_focus(false);
             }
             VK_APPS | VK_F10 if (k == VK_APPS || shift) && !menu => return self.press_focus(true),
+            VK_V if ctrl && self.st.field.is_none() && self.panel() == Some(&What::NotoTasks) && self.st.noto.qa.open => {
+                self.noto_qa_act(crate::nototasks::QaAct::PasteClipboardAttachment);
+                return;
+            }
             _ => {}
         }
         if let (Some(f), None) = (self.st.field, self.focus) {
