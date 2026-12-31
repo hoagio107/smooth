@@ -1,5 +1,5 @@
-//! Standalone Notifications and Calendar panels so Pill and Date & Clock can bind independently.
-use super::home::{apply_pill_height, calendar_height, draw_calendar, draw_notes_body, NOTE_ROW_H};
+//! Standalone Notifications panel so Pill and Date & Clock can bind independently.
+use super::home::{apply_pill_height, draw_notes_body, NOTE_ROW_H};
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::tr;
@@ -40,12 +40,4 @@ pub fn notifications_draw(ui: &mut Ui) {
 
 pub fn notifications_body(ui: &mut Ui) {
     draw_notes_body(ui, ui.p.area());
-}
-
-pub fn calendar_size(st: &State, ctx: Ctx) -> (f32, f32) {
-    (W, (PAD + calendar_height(st) + PAD).min(ctx.h - 24.0))
-}
-
-pub fn calendar_draw(ui: &mut Ui) {
-    draw_calendar(ui, ui.p.area().inset(PAD, PAD));
 }

@@ -429,7 +429,7 @@ fn draw_card(ui: &mut Ui, card_r: Rect, hints: &[crate::nototasks::QaTokenHint],
 
     // Elevated card shell matching NotoTasks dark/light floating composer.
     ui.p.fill(card_r, 14.0, popover_surface(c));
-    ui.p.stroke(card_r, 14.0, 1.0, c.rim);
+    ui.p.stroke(card_r, 14.0, 1.0, c.rim.0);
 
     let mut r = card_r.inset(14.0, 14.0);
 
@@ -683,7 +683,7 @@ fn sub_popover_size(st: &State, sub: QaSub) -> (f32, f32) {
     match sub {
         QaSub::Schedule => {
             let first = Date::new(qa.cal_anchor.y, qa.cal_anchor.m, 1);
-            let start = first.week_start(st.cfg.general.week_starts_monday);
+            let start = first.week_start(st.first_day());
             let weeks = ((first.days() - start.days()) as usize + first.month_len() as usize).div_ceil(7);
             let row_h = 36.0;
             (318.0, 20.0 + 40.0 + 9.0 + 30.0 + 20.0 + weeks as f32 * row_h + 34.0 + 9.0 + 34.0 + 18.0)
@@ -722,7 +722,7 @@ fn draw_sub_popover(ui: &mut Ui, r: Rect, sub: QaSub) {
     // Soft elevation halo behind floating sub-popover so it separates clearly from the card underneath.
     ui.p.fill(r.inset(-2.0, -2.0).offset(0.0, 3.0), 16.0, Color::BLACK.alpha(if c.dark { 0.34 } else { 0.14 }));
     ui.p.fill(r, 14.0, sub_popover_surface(c));
-    ui.p.stroke(r, 14.0, 1.0, c.rim);
+    ui.p.stroke(r, 14.0, 1.0, c.rim.0);
     // Block pointer hit-through to card fields underneath this floating sub-popover.
     ui.spot(r, "", 14.0, Act::None).glow = None;
     let inner = r.inset(10.0, 10.0);
@@ -792,7 +792,7 @@ fn draw_schedule_sub(ui: &mut Ui, mut a: Rect) {
 
     // Weekday row
     let first = Date::new(qa.cal_anchor.y, qa.cal_anchor.m, 1);
-    let start = first.week_start(st.cfg.general.week_starts_monday);
+    let start = first.week_start(st.first_day());
     for (i, col_r) in a.cut_top(20.0).columns(7, 2.0).into_iter().enumerate() {
         ui.center(weekday_short(start.add(i as i64).weekday()).trim_end_matches('.'), col_r, 11.0, 500, c.faint);
     }

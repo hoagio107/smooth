@@ -23,7 +23,7 @@ fn weeks(st: &State) -> usize {
         return 1;
     }
     let first = Date::new(st.noto.day.y, st.noto.day.m, 1);
-    let start = first.week_start(st.cfg.general.week_starts_monday);
+    let start = first.week_start(st.first_day());
     ((first.days() - start.days()) as usize + first.month_len() as usize).div_ceil(7)
 }
 
@@ -132,7 +132,7 @@ pub fn draw(ui: &mut Ui) {
     let cfg = &st.cfg.nototasks;
     let today = st.today();
     let day = st.noto.day;
-    let monday = st.cfg.general.week_starts_monday;
+    let first_day = st.first_day();
     let mut a = ui.p.area().inset(PAD, PAD);
 
     // 1. Header bar (Calendar header OR compact NotoTasks header) + optional Search & Open App icons.
@@ -174,7 +174,7 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(4.0);
 
         // Weekday names.
-        let first = if st.noto.month { Date::new(day.y, day.m, 1) } else { day }.week_start(monday);
+        let first = if st.noto.month { Date::new(day.y, day.m, 1) } else { day }.week_start(first_day);
         for (i, r) in a.cut_top(22.0).columns(7, 4.0).into_iter().enumerate() {
             ui.center(weekday_short(first.add(i as i64).weekday()).trim_end_matches('.'), r, 12.0, 500, c.faint);
         }
@@ -436,7 +436,7 @@ pub(super) fn draw_project_picker_popup(ui: &mut Ui, r: Rect) {
     // Soft elevation halo + elevated glass card surface matching Quick Add sub-popovers.
     ui.p.fill(r.inset(-2.0, -2.0).offset(0.0, 3.0), 16.0, Color::BLACK.alpha(if c.dark { 0.34 } else { 0.14 }));
     ui.p.fill(r, 14.0, super::nototasks_qa::sub_popover_surface(c));
-    ui.p.stroke(r, 14.0, 1.0, c.rim);
+    ui.p.stroke(r, 14.0, 1.0, c.rim.0);
     ui.spot(r, "", 14.0, Act::None).glow = None;
 
     let mut inner = r.inset(10.0, 10.0);
