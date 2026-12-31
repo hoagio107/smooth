@@ -4,29 +4,49 @@ use serde_json::Value;
 use std::fmt;
 
 /// Where releases come from.
-pub const REPO: &str = "fursonek/smooth";
+pub const REPO: &str = "hoagio107/smooth";
+/// Fork revision on top of the upstream `CARGO_PKG_VERSION` (`0` = upstream, `1` = `-nototasks`, `2+` = `-nototasks.N`).
+pub const EDITION_REV: u32 = 2;
 /// The file of a release that is the program, for this processor. Older copies know the first name only.
 const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(pub u32, pub u32, pub u32);
+pub struct Version(pub u32, pub u32, pub u32, pub u32);
 impl Version {
-    /// `0.2.0`, also with a `v` in front. A beta has more after that and is not for everybody, so it is none.
+    /// `0.7.1`, `v0.7.1-nototasks`, or `v0.7.1-nototasks.2`. Other pre-releases (`-beta`, `-rc.1`) are none.
     pub fn parse(s: &str) -> Option<Version> {
-        let mut n = s.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
-        let v = Version(n.next()??, n.next()??, n.next()??);
+        let raw = s.trim().trim_start_matches('v');
+        let (base, rev) = match raw.split_once('-') {
+            None => (raw, 0),
+            Some((base, "nototasks")) => (base, 1),
+            Some((base, suffix)) => {
+                let tail = suffix.strip_prefix("nototasks.")?;
+                let rev = (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())).then(|| tail.parse::<u32>().ok())??;
+                if rev == 0 {
+                    return None;
+                }
+                (base, rev)
+            }
+        };
+        let mut n = base.split('.').map(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok())?);
+        let v = Version(n.next()??, n.next()??, n.next()??, rev);
         n.next().is_none().then_some(v)
     }
     /// The one that is running.
     pub fn own() -> Version {
-        Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_default()
+        let base = Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or_default();
+        Version(base.0, base.1, base.2, EDITION_REV)
     }
 }
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+        match self.3 {
+            0 => write!(f, "{}.{}.{}", self.0, self.1, self.2),
+            1 => write!(f, "{}.{}.{}-nototasks", self.0, self.1, self.2),
+            rev => write!(f, "{}.{}.{}-nototasks.{rev}", self.0, self.1, self.2),
+        }
     }
 }
 
@@ -151,12 +171,12 @@ mod tests {
 
     fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
         let mut v = serde_json::json!({
-            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
+            "tag_name": "v0.7.1-nototasks.2", "draft": false, "prerelease": false, "html_url": "https://github.com/hoagio107/smooth/releases/tag/v0.7.1-nototasks.2",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
                 "name": FILE, "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
-                "url": "https://api.github.com/repos/fursonek/smooth/releases/assets/1",
-                "browser_download_url": "https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe",
+                "url": "https://api.github.com/repos/hoagio107/smooth/releases/assets/1",
+                "browser_download_url": "https://github.com/hoagio107/smooth/releases/download/v0.7.1-nototasks.2/smooth.exe",
             }],
         });
         change(&mut v);
@@ -169,17 +189,30 @@ mod tests {
     #[test]
     fn versions() {
         let v = |s| Version::parse(s);
-        assert_eq!(v("v0.2.10"), Some(Version(0, 2, 10)));
+        assert_eq!(v("v0.2.10"), Some(Version(0, 2, 10, 0)));
+        assert_eq!(v("v0.7.1-nototasks"), Some(Version(0, 7, 1, 1)));
+        assert_eq!(v("v0.7.1-nototasks.1"), Some(Version(0, 7, 1, 1)));
+        assert_eq!(v("v0.7.1-nototasks.2"), Some(Version(0, 7, 1, 2)));
         assert!(v("0.2.10") > v("0.2.9") && v("1.0.0") > v("0.99.99"));
-        for bad in ["", "v", "1.2", "1.2.3.4", "0.3.0-beta", "1.+2.3", "1.2.99999999999"] {
+        assert!(v("0.7.1") < v("0.7.1-nototasks"));
+        assert!(v("0.7.1-nototasks") < v("0.7.1-nototasks.2"));
+        assert!(v("0.7.1-nototasks.2") < v("0.7.1-nototasks.10"));
+        assert!(v("0.7.1-nototasks.10") < v("0.7.2"));
+        assert!(v("0.7.2") < v("0.7.2-nototasks"));
+        for ver in [Version(0, 7, 1, 0), Version(0, 7, 1, 1), Version(0, 7, 1, 2), Version(0, 7, 1, 10)] {
+            assert_eq!(Version::parse(&ver.to_string()), Some(ver));
+        }
+        for bad in ["", "v", "1.2", "1.2.3.4", "0.3.0-beta", "0.7.1-rc.1", "0.7.1-nototasks.0", "0.7.1-nototasks.", "0.7.1-nototasks.abc", "0.7.1-nototasks.1.2", "1.+2.3", "1.2.99999999999"] {
             assert_eq!(v(bad), None, "{bad}");
         }
-        assert_eq!(Version::own().to_string(), env!("CARGO_PKG_VERSION"));
+        let own = Version::own();
+        assert_eq!(Version::parse(&own.to_string()), Some(own));
+        assert!(own.to_string().starts_with(env!("CARGO_PKG_VERSION")));
     }
     #[test]
     fn a_release() {
         let r = answer(|_| {}).unwrap();
-        assert_eq!((r.version, r.size), (Version(0, 3, 0), 3_000_000));
+        assert_eq!((r.version, r.size), (Version(0, 7, 1, 2), 3_000_000));
         assert!(r.sum.starts_with("ba7816bf"));
         assert_eq!(r.notes, [Note::Head("New".into()), Note::Item("Updates from the program itself, with notes".into()), Note::Item("Second".into()), Note::Text("Thanks!".into())]);
     }
@@ -200,26 +233,27 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth-shell/releases/download/v0.3.0/smooth.exe".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth/releases/download/v0.7.2/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/hoagio107/smooth-shell/releases/download/v0.7.1-nototasks.2/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/hoagio107/smooth/releases/download/v0.7.1-nototasks.2/smooth.exe".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
     }
     #[test]
     fn told_once() {
         let mut m = Memory::default();
-        assert!(m.tell(Version(0, 3, 0)) && !m.tell(Version(0, 3, 0)) && !m.tell(Version(0, 2, 9)) && m.tell(Version(0, 3, 1)));
+        assert!(m.tell(Version(0, 7, 1, 1)) && !m.tell(Version(0, 7, 1, 1)) && !m.tell(Version(0, 7, 1, 0)) && m.tell(Version(0, 7, 1, 2)));
     }
     #[test]
     fn after_an_update() {
         let mut m = Memory::default();
         // The very first start is no update.
-        assert_eq!(m.begin(Version(0, 2, 0)), None);
-        assert_eq!(m.begin(Version(0, 3, 0)), Some(News::Updated));
-        assert_eq!(m.begin(Version(0, 3, 0)), None);
+        assert_eq!(m.begin(Version(0, 7, 1, 1)), None);
+        assert_eq!(m.begin(Version(0, 7, 1, 2)), Some(News::Updated));
+        assert_eq!(m.begin(Version(0, 7, 1, 2)), None);
         // Back to an old one by hand.
-        assert_eq!(m.begin(Version(0, 2, 0)), None);
-        m.failed = "0.3.1".into();
-        assert_eq!(m.begin(Version(0, 2, 0)), Some(News::Failed("0.3.1".into())));
-        assert_eq!(m.begin(Version(0, 2, 0)), None);
+        assert_eq!(m.begin(Version(0, 7, 1, 1)), None);
+        m.failed = "0.7.1-nototasks.3".into();
+        assert_eq!(m.begin(Version(0, 7, 1, 1)), Some(News::Failed("0.7.1-nototasks.3".into())));
+        assert_eq!(m.begin(Version(0, 7, 1, 1)), None);
     }
 }

@@ -15,6 +15,18 @@ try {
         } else {
             throw "Could not determine workspace version from Cargo.toml"
         }
+        $releaseRsPath = Join-Path $RepoRoot "crates\core\src\release.rs"
+        if (Test-Path $releaseRsPath) {
+            $releaseRs = Get-Content $releaseRsPath -Raw
+            if ($releaseRs -match '(?m)^pub const EDITION_REV:\s*u32\s*=\s*(\d+);') {
+                $rev = [int]$Matches[1]
+                if ($rev -eq 1) {
+                    $Version = "$Version-nototasks"
+                } elseif ($rev -gt 1) {
+                    $Version = "$Version-nototasks.$rev"
+                }
+            }
+        }
     }
 
     if (-not $SkipBuild) {
